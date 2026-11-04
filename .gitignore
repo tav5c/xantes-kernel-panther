@@ -1,0 +1,32 @@
+# Build output directories
+/out*/
+/out
+
+# kbuild artefacts (in case an in-tree build ever happens)
+*.o
+*.o.*
+*.a
+*.s
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+*.cmd
+.*.cmd
+*.d
+.tmp_*
+vmlinux*
+System.map
+Module.symvers
+modules.builtin*
+modules.order
+include/config/
+include/generated/
+include/ksym/
+arch/*/include/generated/
+rust/*.o
+
+# editor / tooling
+__pycache__/
+*.pyc
