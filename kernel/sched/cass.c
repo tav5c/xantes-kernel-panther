@@ -107,12 +107,25 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 }
 
 /*
+ * GS201 PORT NOTE: the upstream check below only detects a prime CPU when it
+ * is the ONLY CPU at maximum capacity. gs201 (Tensor G2) has two X1 cores
+ * (cpu6 and cpu7) at SCHED_CAPACITY_SCALE, so the check is always false and
+ * all prime-specific logic is dead. cass_prime_x1 switches to a capacity
+ * based test that recognises both X1 cores. Default off: it changes wake
+ * placement and must be measured, not assumed.
+ */
+static bool cass_prime_x1 __read_mostly;
+
+/*
  * Returns true if @c is a CPU with the maximum possible original capacity and
  * there's only one such CPU in the system (i.e., if @c is the prime CPU).
  */
 static __always_inline
 bool cass_prime_cpu(const struct cass_cpu_cand *c)
 {
+	if (cass_prime_x1)
+		return c->cap_orig == SCHED_CAPACITY_SCALE;
+
 	/*
 	 * On arm64, the prime CPU is always the last CPU. If it doesn't have
 	 * the same original capacity as the prior CPU, then it is prime.
@@ -161,6 +174,7 @@ static bool cass_smaller_cluster __read_mostly;
 #define MODULE_PARAM_PREFIX "cass."
 module_param_named(em_cluster, cass_em_cluster, bool, 0644);
 module_param_named(smaller_cluster, cass_smaller_cluster, bool, 0644);
+module_param_named(prime_x1, cass_prime_x1, bool, 0644);
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX KBUILD_MODNAME "."
 
