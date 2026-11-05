@@ -136,7 +136,8 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
 					goto orig_flow;
 				}
 				dpath = d_path(&file->f_path, pathname, PAGE_SIZE);
-				if (!dpath) {
+				/* d_path never returns NULL, it returns ERR_PTR */
+				if (IS_ERR_OR_NULL(dpath)) {
 					goto out_kfree;
 				}
 				if (kern_path(dpath, 0, &path)) {
