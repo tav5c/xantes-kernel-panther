@@ -111,6 +111,12 @@ void susfs_add_sus_path(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		SUSFS_LOGE("target_pathname is not NUL terminated\n");
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
 	if (info.err) {
 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
@@ -158,6 +164,12 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		SUSFS_LOGE("target_pathname is not NUL terminated\n");
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -936,6 +948,13 @@ void susfs_add_open_redirect(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_open_redirect __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
+	    !memchr(info.redirected_pathname, '\0', sizeof(info.redirected_pathname))) {
+		info.err = -EINVAL;
+		SUSFS_LOGE("path is not NUL terminated\n");
 		goto out_copy_to_user;
 	}
 
