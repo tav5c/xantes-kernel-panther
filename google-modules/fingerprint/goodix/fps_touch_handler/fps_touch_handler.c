@@ -34,6 +34,18 @@
 #include <linux/notifier.h>
 #endif
 #include "fps_touch_handler.h"
+#include <linux/pm_qos.h>
+static struct pm_qos_request fth_udfps_qos_req;
+static DEFINE_MUTEX(fth_udfps_qos_mutex);
+static bool fth_udfps_qos_added;
+static void fth_udfps_qos_release(struct work_struct *work)
+{
+	mutex_lock(&fth_udfps_qos_mutex);
+	if (fth_udfps_qos_added)
+		cpu_latency_qos_update_request(&fth_udfps_qos_req, PM_QOS_DEFAULT_VALUE);
+	mutex_unlock(&fth_udfps_qos_mutex);
+}
+static DECLARE_DELAYED_WORK(fth_udfps_qos_work, fth_udfps_qos_release);
 
 #define FTH_DEV "fth"
 #define MINOR_NUM_FD 0
@@ -110,6 +122,16 @@ static void fth_fd_report_event(struct fth_drvdata *drvdata,
 	}
 	mutex_unlock(&drvdata->fd_events_mutex);
 	wake_up_interruptible(&drvdata->read_wait_queue_fd);
+	if (event->state == FTH_TOUCH_STATE_DOWN) {
+		mutex_lock(&fth_udfps_qos_mutex);
+		if (!fth_udfps_qos_added) {
+			cpu_latency_qos_add_request(&fth_udfps_qos_req, PM_QOS_DEFAULT_VALUE);
+			fth_udfps_qos_added = true;
+		}
+		cpu_latency_qos_update_request(&fth_udfps_qos_req, 0);
+		mutex_unlock(&fth_udfps_qos_mutex);
+		mod_delayed_work(system_highpri_wq, &fth_udfps_qos_work, msecs_to_jiffies(350));
+	}
 }
 
 static int fth_touch_connect(struct input_handler *handler,
