@@ -9,6 +9,8 @@
 
 #include <linux/types.h>
 #include <linux/notifier.h>
+#include <linux/pm_qos.h>
+#include <linux/workqueue.h>
 /**********************************************************/
 enum FP_MODE {
 	GF_IMAGE_MODE = 0,
@@ -137,6 +139,13 @@ struct gf_dev {
 #endif
 	char device_available;
 	char fb_black;
+
+	/* Lockscreen UDFPS CPU wake boost. libperfmgr writes are discarded on
+	 * this kernel, so the interrupt raises a PM-QoS CPU DMA latency
+	 * request itself instead of relying on the PowerHAL.
+	 */
+	struct pm_qos_request udfps_qos_req;
+	struct delayed_work udfps_qos_work;
 };
 
 int gf_parse_dts(struct gf_dev *gf_dev);

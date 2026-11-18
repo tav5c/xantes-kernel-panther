@@ -309,16 +309,38 @@ static void nav_event_input(struct gf_dev *gf_dev, gf_nav_event_t nav_event)
 	}
 }
 
+/* How long the UDFPS interrupt keeps the CPU DMA latency request active. */
+#define UDFPS_QOS_BOOST_MS 350
+
+static void gf_udfps_qos_release(struct work_struct *work)
+{
+	struct gf_dev *gf_dev = container_of(work, struct gf_dev,
+					     udfps_qos_work.work);
+
+	cpu_latency_qos_update_request(&gf_dev->udfps_qos_req,
+				       PM_QOS_DEFAULT_VALUE);
+}
+
 static irqreturn_t gf_irq(int irq, void *handle)
 {
+	struct gf_dev *gf_dev = &gf;
+
+	/*
+	 * Wake the idle clusters immediately on a UDFPS touch. libperfmgr
+	 * writes are redirected to /dev/null on this kernel, so the PowerHAL
+	 * boost never reaches the scheduler; a 350 ms CPU DMA latency request
+	 * of 0 us does.
+	 */
+	cpu_latency_qos_update_request(&gf_dev->udfps_qos_req, 0);
+	mod_delayed_work(system_highpri_wq, &gf_dev->udfps_qos_work,
+			 msecs_to_jiffies(UDFPS_QOS_BOOST_MS));
+
 #if defined(GF_NETLINK_ENABLE)
 	char msg = GF_NET_EVENT_IRQ;
 
 	__pm_wakeup_event(fp_wakeup_source, WAKELOCK_HOLD_TIME);
 	sendnlmsg(&msg);
 #elif defined(GF_FASYNC)
-	struct gf_dev *gf_dev = &gf;
-
 	if (gf_dev->async)
 		kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
 #endif
@@ -685,6 +707,10 @@ static int gf_probe(struct platform_device *pdev)
 
 	fp_wakeup_source = wakeup_source_register(NULL, "fp_wakeup");
 
+	cpu_latency_qos_add_request(&gf_dev->udfps_qos_req,
+				    PM_QOS_DEFAULT_VALUE);
+	INIT_DELAYED_WORK(&gf_dev->udfps_qos_work, gf_udfps_qos_release);
+
 	/*
 	 * If we can allocate a minor number, hook up this device.
 	 * Reusing minors is fine so long as udev or mdev is working.
@@ -741,6 +767,8 @@ static void gf_remove(struct platform_device *pdev)
 {
 	struct gf_dev *gf_dev = &gf;
 
+	cancel_delayed_work_sync(&gf_dev->udfps_qos_work);
+	cpu_latency_qos_remove_request(&gf_dev->udfps_qos_req);
 	wakeup_source_unregister(fp_wakeup_source);
 	if (gf_dev->input)
 		input_unregister_device(gf_dev->input);
