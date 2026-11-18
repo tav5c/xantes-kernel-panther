@@ -1045,7 +1045,12 @@ int gxp_pm_init(struct gxp_dev *gxp)
 	}
 	mutex_init(&mgr->set_acpm_state_work_lock);
 	mutex_init(&mgr->req_pm_qos_work_lock);
-	gxp->power_mgr->wq = create_singlethread_workqueue("gxp_power_work_queue");
+	/*
+	 * Keep the ordered single-worker semantics but let the workqueue
+	 * core park the worker when the system is idle.
+	 */
+	gxp->power_mgr->wq = alloc_workqueue("gxp_power_work_queue",
+					    WQ_POWER_EFFICIENT, 1);
 	if (!gxp->power_mgr->wq) {
 		ret = -ENOMEM;
 		goto err_pm_destroy;
