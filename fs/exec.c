@@ -1935,14 +1935,24 @@ out:
 	return retval;
 }
 
+/* The KSU hooks are called on the exec fast path. Ask the compiler to inline
+ * them where it can; the attribute is Clang-only, so keep it behind a guard so
+ * the file still compiles under GCC.
+ */
+#if defined(__clang__)
+#define KSU_HOOK_INLINE [[clang::always_inline]]
+#else
+#define KSU_HOOK_INLINE
+#endif
+
 #ifdef CONFIG_KSU_SUSFS
 extern struct static_key_true ksu_su_compat_enabled;
 extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
-extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
+KSU_HOOK_INLINE extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
 			void *envp, int *flags);
-extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+KSU_HOOK_INLINE extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 				void *envp, int *flags);
-extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+KSU_HOOK_INLINE extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 				void *envp, int *flags, int *retval);
 #ifndef KSU_NO_PREINIT
 extern int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user);
