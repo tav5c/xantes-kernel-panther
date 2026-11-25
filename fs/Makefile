@@ -142,3 +142,4 @@ obj-$(CONFIG_BPF_LSM)		+= bpf_fs_kfuncs.o
 # KernelSU-Next in this tree has no preinit implementation; the 6.12 SUSFS
 # patch guards its preinit hooks with KSU_NO_PREINIT in fs/exec.c.
 ccflags-$(CONFIG_KSU_SUSFS) += -DKSU_NO_PREINIT
+obj-$(CONFIG_HYBRIDMOUNT)	+= hybridmount/

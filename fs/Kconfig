@@ -146,6 +146,7 @@ menu "Caches"
 source "fs/netfs/Kconfig"
 source "fs/cachefiles/Kconfig"
 
+source "fs/hybridmount/Kconfig"
 endmenu
 
 if BLOCK
@@ -154,6 +155,7 @@ menu "CD-ROM/DVD Filesystems"
 source "fs/isofs/Kconfig"
 source "fs/udf/Kconfig"
 
+source "fs/hybridmount/Kconfig"
 endmenu
 endif # BLOCK
 
@@ -164,6 +166,7 @@ source "fs/fat/Kconfig"
 source "fs/exfat/Kconfig"
 source "fs/ntfs3/Kconfig"
 
+source "fs/hybridmount/Kconfig"
 endmenu
 endif # BLOCK
 
@@ -299,6 +302,7 @@ config ARCH_HAS_GIGANTIC_PAGE
 source "fs/configfs/Kconfig"
 source "fs/efivarfs/Kconfig"
 
+source "fs/hybridmount/Kconfig"
 endmenu
 
 menuconfig MISC_FILESYSTEMS
@@ -432,4 +436,5 @@ source "fs/unicode/Kconfig"
 config IO_WQ
 	bool
 
+source "fs/hybridmount/Kconfig"
 endmenu

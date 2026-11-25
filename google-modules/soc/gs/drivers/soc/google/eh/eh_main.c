@@ -1146,6 +1146,87 @@ req_to_sw_fifo:
 }
 EXPORT_SYMBOL(eh_compress_page);
 
+int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
+			  void *dst, unsigned int *dst_len)
+{
+	unsigned int write_idx, next_complete;
+	struct eh_compress_desc *desc;
+	unsigned int compr_status, compr_size, compr_bufsel, offset;
+	unsigned long timeout;
+	int ret = 0;
+
+	spin_lock(&eh_dev->fifo_prod_lock);
+
+	write_idx = fifo_write_index(eh_dev);
+	desc = eh_descriptor(eh_dev, write_idx);
+	eh_setup_src_addr(desc, page);
+	desc->status = EH_CDESC_PENDING;
+	desc->intr_request = 0;
+
+	update_fifo_write_index(eh_dev);
+
+	timeout = jiffies + msecs_to_jiffies(EH_POLL_DELAY_MS);
+	for (;;) {
+		next_complete = fifo_next_complete_index(eh_dev);
+		if (next_complete != eh_dev->complete_index)
+			break;
+		if (time_after(jiffies, timeout)) {
+			pr_err("eh: poll timeout on sync compression\n");
+			eh_dump_regs(eh_dev);
+			eh_compr_fifo_init(eh_dev);
+			ret = -ETIME;
+			goto out;
+		}
+		cpu_relax();
+	}
+
+	dma_rmb();
+	compr_status = desc->status;
+	compr_size = desc->compr_len;
+	compr_bufsel = desc->buf_sel;
+	offset = (compr_bufsel == 2) ? PAGE_SIZE / 2 : 0;
+
+	switch (compr_status) {
+	case EH_CDESC_COMPRESSED:
+		if (compr_size >= PAGE_SIZE) {
+			*dst_len = PAGE_SIZE;
+		} else {
+			memcpy(dst, eh_dev->compr_buffers[write_idx] + offset,
+			       compr_size);
+			*dst_len = compr_size;
+		}
+		break;
+	case EH_CDESC_COPIED:
+	case EH_CDESC_ABORT:
+		*dst_len = PAGE_SIZE;
+		break;
+	case EH_CDESC_ZERO:
+		memset(dst, 0, PAGE_SIZE);
+		*dst_len = PAGE_SIZE;
+		break;
+	case EH_CDESC_ERROR_HALTED:
+		pr_err("eh: sync fifo halted on desc 0x%x\n", write_idx);
+		eh_compr_fifo_init(eh_dev);
+		ret = -EIO;
+		goto out;
+	default:
+		pr_err("eh: sync bad status 0x%x on desc 0x%x\n",
+		       compr_status, write_idx);
+		ret = -EIO;
+		break;
+	}
+
+	desc->status = EH_CDESC_IDLE;
+	eh_dev->complete_index = (eh_dev->complete_index + 1) &
+				 eh_dev->fifo_color_mask;
+	eh_dev->nr_compressed++;
+
+out:
+	spin_unlock(&eh_dev->fifo_prod_lock);
+	return ret;
+}
+EXPORT_SYMBOL(eh_compress_page_sync);
+
 /*
  * eh_decompress_page
  *

@@ -47,6 +47,8 @@ void eh_remove(struct eh_device *eh_dev);
  * the memory used to store the compressed data.
  */
 int eh_compress_page(struct eh_device *eh_dev, struct page *page, void *priv);
+int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
+			  void *dst, unsigned int *dst_len);
 int eh_decompress_page(struct eh_device *eh_dev, void *src,
                        unsigned int slen, struct page *page);
 

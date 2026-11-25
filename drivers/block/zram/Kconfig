@@ -154,3 +154,11 @@ config ZRAM_ANDROID_IOCTL
 	 on a target process's virtual memory areas (VMAs) in zram. Then we can
 	 invokes the corresponding operations like writeback the compressed
 	 pages into the backing device.
+
+config ZRAM_BACKEND_LZ77EH
+	bool "lz77eh hardware compression support (Google Emerald Hill)"
+	depends on ZRAM && GOOGLE_EH
+	default y
+	help
+	  Support Google Emerald Hill hardware LZ77 compression engine as a
+	  zram backend (lz77eh) alongside upstream 6.12 zram features.

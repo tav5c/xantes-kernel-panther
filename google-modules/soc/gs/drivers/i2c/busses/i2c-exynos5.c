@@ -1360,9 +1360,11 @@ static int exynos5_i2c_runtime_suspend(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct exynos5_i2c *i2c = platform_get_drvdata(pdev);
 
-	clk_disable(i2c->clk);
+	if (i2c->runtime_resumed) {
+		clk_disable(i2c->clk);
+		i2c->runtime_resumed = 0;
+	}
 	exynos_update_ip_idle_status(i2c->idle_ip_index, 1);
-	i2c->runtime_resumed = 0;
 
 	return 0;
 }
@@ -1375,11 +1377,11 @@ static int exynos5_i2c_runtime_resume(struct device *dev)
 
 	exynos_update_ip_idle_status(i2c->idle_ip_index, 0);
 	ret = clk_enable(i2c->clk);
-	i2c->runtime_resumed = 1;
 	if (ret) {
 		exynos_update_ip_idle_status(i2c->idle_ip_index, 1);
 		return ret;
 	}
+	i2c->runtime_resumed = 1;
 
 	return 0;
 }
