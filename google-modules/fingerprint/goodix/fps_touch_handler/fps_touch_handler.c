@@ -122,7 +122,7 @@ static void fth_fd_report_event(struct fth_drvdata *drvdata,
 	}
 	mutex_unlock(&drvdata->fd_events_mutex);
 	wake_up_interruptible(&drvdata->read_wait_queue_fd);
-	if (event->state == FTH_TOUCH_STATE_DOWN) {
+	if (event->state == FTH_EVENT_FINGER_DOWN) {
 		mutex_lock(&fth_udfps_qos_mutex);
 		if (!fth_udfps_qos_added) {
 			cpu_latency_qos_add_request(&fth_udfps_qos_req, PM_QOS_DEFAULT_VALUE);
