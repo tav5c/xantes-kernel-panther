@@ -645,4 +645,10 @@ source "drivers/misc/uacce/Kconfig"
 source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
+config FORCE_FAST_CHARGE
+	bool "Force AC charge mode (SDP -> CDP) via sysfs"
+	default y
+	help
+	  Exposes /sys/kernel/fast_charge/force_fast_charge (default 0).
+
 endmenu
