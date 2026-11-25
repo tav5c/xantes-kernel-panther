@@ -106,5 +106,14 @@ struct eh_device {
 	/* keep pending request */
 	struct eh_sw_fifo sw_fifo;
 	atomic64_t nr_stall;
+
+	/* sync (lz77eh zram backend) users in flight; blocks suspend */
+	atomic_t sync_users;
+	/* set by eh_suspend(), cleared by eh_resume(); HW must not be touched */
+	bool suspended;
+	/* register dump only once: readq()s are expensive and can hang */
+	atomic_t dumped;
+	/* serialize CPUs that share a DCMD slot when slots < nr_cpu_ids */
+	spinlock_t dcmd_lock[EH_MAX_DCMD];
 };
 #endif

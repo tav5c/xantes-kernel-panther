@@ -61,6 +61,9 @@ static int lz77eh_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	struct eh_device *eh_dev = params->drv_data;
 	struct page *page = zram_ptr_to_page(req->dst);
 
+	if (!req->src_len || req->src_len > PAGE_SIZE)
+		return -EINVAL;
+
 	return eh_decompress_page(eh_dev, (void *)req->src, req->src_len, page);
 }
 
