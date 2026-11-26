@@ -84,7 +84,8 @@ static int s2mpu_passthrough_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(dev->of_node, "deny-all"))
 		return 0;
-	if (!dev->pm_domain && !of_property_read_bool(dev->of_node, "always-on"))
+	if (!dev->pm_domain && !of_property_read_bool(dev->of_node, "always-on") &&
+	    !of_node_name_prefix(dev->of_node, "s2mpu_eh"))
 		return 0;
 
 	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
