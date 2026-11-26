@@ -172,12 +172,16 @@ static void irq_insert_desc(unsigned int irq, struct irq_desc *desc)
 {
 	MA_STATE(mas, &sparse_irqs, irq, irq);
 	WARN_ON(mas_store_gfp(&mas, desc, GFP_KERNEL) != 0);
+	sbalance_desc_add(desc);
 }
 
 static void delete_irq_desc(unsigned int irq)
 {
 	MA_STATE(mas, &sparse_irqs, irq, irq);
-	mas_erase(&mas);
+	struct irq_desc *desc = mas_erase(&mas);
+
+	if (desc)
+		sbalance_desc_del(desc);
 }
 
 #ifdef CONFIG_SPARSE_IRQ

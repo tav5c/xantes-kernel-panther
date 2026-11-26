@@ -147,6 +147,42 @@ config GENERIC_IRQ_DEBUGFS
 config GENERIC_IRQ_KEXEC_CLEAR_VM_FORWARD
 	bool
 
+config IRQ_SBALANCE
+	bool "Simple capacity-aware IRQ balancer (sbalance)"
+	depends on SMP && SPARSE_IRQ
+	default n
+	help
+	  Kernel thread that periodically moves the heaviest movable IRQs
+	  from the most interrupt-heavy CPU to the least-heavy ones, scaling
+	  interrupt counts by CPU capacity so asymmetric systems balance
+	  proportionally. Intended for devices without irqbalance.
+
+if IRQ_SBALANCE
+
+config IRQ_SBALANCE_POLL_MSEC
+	int "SBalance polling interval (ms)"
+	range 10 5000
+	default 250
+	help
+	  How often SBalance samples per-CPU and per-IRQ counts.
+
+config IRQ_SBALANCE_THRESH
+	int "SBalance imbalance threshold (scaled interrupts per poll)"
+	range 1 100000
+	default 250
+	help
+	  Minimum scaled interrupt-count gap between the heaviest and
+	  lightest CPU (per polling window) before any IRQ is moved.
+
+config SBALANCE_EXCLUDE_CPUS
+	string "CPUs SBalance must not move IRQs onto (cpulist)"
+	default ""
+	help
+	  cpulist syntax, e.g. "6-7". IRQs already on these CPUs may still be
+	  moved away; none will be moved onto them.
+
+endif # IRQ_SBALANCE
+
 endmenu
 
 config GENERIC_IRQ_MULTI_HANDLER

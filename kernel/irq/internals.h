@@ -140,6 +140,17 @@ static inline void unregister_handler_proc(unsigned int irq,
 
 extern bool irq_can_set_affinity_usr(unsigned int irq);
 
+#ifdef CONFIG_IRQ_SBALANCE
+extern void sbalance_desc_add(struct irq_desc *desc);
+extern void sbalance_desc_del(struct irq_desc *desc);
+extern bool __irq_can_set_affinity(struct irq_desc *desc);
+extern int irq_set_affinity_locked(struct irq_data *data,
+				   const struct cpumask *cpumask, bool force);
+#else
+static inline void sbalance_desc_add(struct irq_desc *desc) { }
+static inline void sbalance_desc_del(struct irq_desc *desc) { }
+#endif
+
 extern void irq_set_thread_affinity(struct irq_desc *desc);
 
 extern int irq_do_set_affinity(struct irq_data *data,
@@ -269,6 +280,10 @@ static inline void kstat_incr_irqs_this_cpu(struct irq_desc *desc)
 {
 	__kstat_incr_irqs_this_cpu(desc);
 	desc->tot_count++;
+#ifdef CONFIG_IRQ_SBALANCE
+	/* tot_count already dirties this line on every IRQ; a store is cheap */
+	WRITE_ONCE(desc->last_cpu, smp_processor_id());
+#endif
 }
 
 static inline int irq_desc_get_node(struct irq_desc *desc)
