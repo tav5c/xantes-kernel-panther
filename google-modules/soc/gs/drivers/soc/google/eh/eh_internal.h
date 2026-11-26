@@ -111,6 +111,8 @@ struct eh_device {
 	atomic_t sync_users;
 	/* set by eh_suspend(), cleared by eh_resume(); HW must not be touched */
 	bool suspended;
+	/* jiffies until which compress skips HW after a sync timeout */
+	unsigned long fault_until;
 	/* register dump only once: readq()s are expensive and can hang */
 	atomic_t dumped;
 	/* serialize CPUs that share a DCMD slot when slots < nr_cpu_ids */

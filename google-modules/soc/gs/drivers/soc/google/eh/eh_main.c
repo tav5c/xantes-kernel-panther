@@ -52,6 +52,9 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/moduleparam.h>
+#include <linux/delay.h>
+#include <asm/sysreg.h>
 #include <linux/vmalloc.h>
 #include <linux/ktime.h>
 #include <linux/sched.h>
@@ -190,7 +193,72 @@ static void eh_sync_exit(struct eh_device *eh_dev)
 	atomic_dec(&eh_dev->sync_users);
 }
 
-#define EH_SYNC_TIMEOUT_NS	(20 * NSEC_PER_MSEC)
+#define EH_SYNC_TIMEOUT_MS	20
+/* pure backstop if the counter ever misbehaves; ~50 ms at 50 ns/poll */
+#define EH_SYNC_MAX_SPINS	(1U << 20)
+
+static bool eh_serialize_decomp;
+module_param_named(serialize_decomp, eh_serialize_decomp, bool, 0644);
+MODULE_PARM_DESC(serialize_decomp,
+		 "Debug: run all decompressions through DCMD slot 0 under one lock");
+
+static unsigned int eh_poll_ndelay;
+module_param_named(poll_ndelay, eh_poll_ndelay, uint, 0644);
+MODULE_PARM_DESC(poll_ndelay,
+		 "Debug: ns to wait between status polls (reduce MMIO hammering)");
+
+static bool eh_dump_on_timeout;
+module_param_named(dump_regs, eh_dump_on_timeout, bool, 0644);
+MODULE_PARM_DESC(dump_regs,
+		 "Debug: dump all registers on a sync timeout (readq storm, off by default)");
+
+/*
+ * Timeouts use the raw architected counter, NOT ktime/jiffies, so they
+ * cannot be fooled by timekeeping being halted or stalled, plus a spin
+ * cap. Neither takes a lock or touches EH.
+ */
+struct eh_poll {
+	u64 start;
+	u64 limit;
+	unsigned int spins;
+};
+
+static inline void eh_poll_init(struct eh_poll *p)
+{
+	u64 freq = read_sysreg(cntfrq_el0);
+
+	if (!freq)
+		freq = 24576000;
+	p->start = read_sysreg(cntvct_el0);
+	p->limit = freq * EH_SYNC_TIMEOUT_MS / 1000;
+	p->spins = 0;
+}
+
+static inline bool eh_poll_expired(struct eh_poll *p)
+{
+	if (eh_poll_ndelay)
+		ndelay(eh_poll_ndelay);
+	if (++p->spins >= EH_SYNC_MAX_SPINS)
+		return true;
+	return (read_sysreg(cntvct_el0) - p->start) > p->limit;
+}
+
+/* Reports facts only; touches no EH register unless dump_regs=1. */
+static void eh_poll_diag(struct eh_device *eh_dev, const char *what,
+			 unsigned int slot, struct eh_poll *p)
+{
+	pr_err_ratelimited("eh: %s timeout slot %u spins %u hw_ticks %llu mono_ns %llu sys_state %d suspended %d users %d cpu %d\n",
+			   what, slot, p->spins,
+			   read_sysreg(cntvct_el0) - p->start,
+			   ktime_get_mono_fast_ns(), system_state,
+			   READ_ONCE(eh_dev->suspended),
+			   atomic_read(&eh_dev->sync_users),
+			   raw_smp_processor_id());
+	/* skip compress for 2 s; decompress cannot be skipped */
+	WRITE_ONCE(eh_dev->fault_until, jiffies + 2 * HZ);
+	if (eh_dump_on_timeout)
+		eh_dump_regs_once(eh_dev);
+}
 
 static inline unsigned int fifo_write_index(struct eh_device *eh_dev)
 {
@@ -467,9 +535,13 @@ static void eh_clear_cintr_status(struct eh_device *eh_dev)
 	 * same address, plus readq() still executes a read barrier afterwards
 	 * which prevents any later loads from being hoisted before the readq().
 	 */
+	int tries = 1000;	/* hard-irq context: never loop forever */
+
 	do {
 		writeq_relaxed(1, eh_dev->regs + EH_REG_INTRP_STS_CMP);
-	} while (readq(eh_dev->regs + EH_REG_INTRP_STS_CMP));
+	} while (readq(eh_dev->regs + EH_REG_INTRP_STS_CMP) && --tries);
+	if (!tries)
+		pr_err_ratelimited("eh: compression irq status stuck\n");
 }
 
 static irqreturn_t eh_compress_irq(int irq, void *data)
@@ -1212,7 +1284,7 @@ int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
 	unsigned int write_idx, next_complete;
 	struct eh_compress_desc *desc;
 	unsigned int compr_status, compr_size, compr_bufsel, offset;
-	u64 deadline;
+	struct eh_poll poll;
 
 	/*
 	 * Every failure below degrades to "incompressible" (dst_len ==
@@ -1220,6 +1292,10 @@ int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
 	 * a sick engine costs ratio but never data or a zram error.
 	 */
 	*dst_len = PAGE_SIZE;
+
+	/* a recent timeout: stop feeding the engine, store raw */
+	if (time_before(jiffies, READ_ONCE(eh_dev->fault_until)))
+		return 0;
 
 	if (!eh_sync_enter(eh_dev))
 		return 0;
@@ -1234,14 +1310,13 @@ int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
 
 	update_fifo_write_index(eh_dev);	/* writeq(): orders desc stores */
 
-	deadline = ktime_get_mono_fast_ns() + EH_SYNC_TIMEOUT_NS;
+	eh_poll_init(&poll);
 	for (;;) {
 		next_complete = fifo_next_complete_index(eh_dev);
 		if (next_complete != eh_dev->complete_index)
 			break;
-		if (ktime_get_mono_fast_ns() > deadline) {
-			pr_err_ratelimited("eh: poll timeout on sync compression\n");
-			eh_dump_regs_once(eh_dev);
+		if (eh_poll_expired(&poll)) {
+			eh_poll_diag(eh_dev, "compress", write_idx, &poll);
 			desc->status = EH_CDESC_IDLE;
 			eh_compr_fifo_init(eh_dev);
 			goto out;
@@ -1303,7 +1378,7 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 {
 	unsigned int slot;
 	bool shared;
-	u64 deadline;
+	struct eh_poll poll;
 	unsigned long status;
 	int ret = 0;
 
@@ -1318,21 +1393,23 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	/* CPU id as DCMD slot; fold if HW has fewer slots than CPUs */
 	slot = get_cpu() % eh_dev->decompr_cmd_count;
 	shared = eh_dev->decompr_cmd_count < nr_cpu_ids;
+	if (eh_serialize_decomp) {
+		slot = 0;
+		shared = true;
+	}
 	if (shared)
 		spin_lock(&eh_dev->dcmd_lock[slot]);
 
 	eh_setup_dcmd(eh_dev, slot, src, slen, page);
 
-	deadline = ktime_get_mono_fast_ns() + EH_SYNC_TIMEOUT_NS;
+	eh_poll_init(&poll);
 	for (;;) {
 		cpu_relax();
 		status = eh_read_dcmd_status(eh_dev, slot);
 		if (status != EH_DCMD_PENDING)
 			break;
-		if (ktime_get_mono_fast_ns() > deadline) {
-			pr_err_ratelimited("eh: poll timeout on decompression slot %u\n",
-					   slot);
-			eh_dump_regs_once(eh_dev);
+		if (eh_poll_expired(&poll)) {
+			eh_poll_diag(eh_dev, "decompress", slot, &poll);
 			ret = -ETIME;
 			goto out;
 		}
@@ -1342,7 +1419,8 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 
 	if (status != EH_DCMD_DECOMPRESSED) {
 		pr_err_ratelimited("eh: dcmd [%u] bad status %lu\n", slot, status);
-		eh_dump_regs_once(eh_dev);
+		if (eh_dump_on_timeout)
+			eh_dump_regs_once(eh_dev);
 		ret = -EIO;
 	}
 out:
@@ -1564,6 +1642,7 @@ static int eh_resume(struct device *dev)
 
 	/* HW is usable again: re-arm one-shot dump, reopen the gate */
 	atomic_set(&eh_dev->dumped, 0);
+	WRITE_ONCE(eh_dev->fault_until, 0);
 	smp_wmb();
 	WRITE_ONCE(eh_dev->suspended, false);
 

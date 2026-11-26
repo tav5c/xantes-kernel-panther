@@ -1025,6 +1025,7 @@ static int exynos5_i2c_xfer(struct i2c_adapter *adap,
 #ifdef CONFIG_PM
 	clk_ret = pm_runtime_get_sync(i2c->dev);
 	if (clk_ret < 0) {
+		pm_runtime_put_noidle(i2c->dev);
 		exynos_update_ip_idle_status(i2c->idle_ip_index, 0);
 		ret = clk_enable(i2c->clk);
 		if (ret) {
