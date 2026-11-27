@@ -663,6 +663,8 @@ DRIVER_TYPE ?= $(CONFIG_BCMDHD)
 #########################
 
 ifneq ($(filter y, $(CONFIG_BCM4389)),)
+  # Affine dhd_dpc to little+mid CPUs 0-5 (exclude X1 prime cores 6-7)
+  DHDCFLAGS += -DCUSTOM_DPC_CPUMASK=0x3f
   #6GHz support
   DHDCFLAGS += -DWL_6G_BAND
   # UNII4 channel support

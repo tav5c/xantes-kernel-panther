@@ -4917,7 +4917,13 @@ dhd_dpc_thread(void *data)
 	tsk_ctl_t *tsk = (tsk_ctl_t *)data;
 	dhd_info_t *dhd = (dhd_info_t *)tsk->parent;
 
-#ifdef CUSTOM_DPC_CPUCORE
+#if defined(CUSTOM_DPC_CPUMASK)
+	{
+		cpumask_t dpc_mask = { .bits[0] = CUSTOM_DPC_CPUMASK };
+
+		set_cpus_allowed_ptr(current, &dpc_mask);
+	}
+#elif defined(CUSTOM_DPC_CPUCORE)
 	set_cpus_allowed_ptr(current, cpumask_of(CUSTOM_DPC_CPUCORE));
 #endif
 #ifdef CUSTOM_SET_CPUCORE

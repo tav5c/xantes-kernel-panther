@@ -22,6 +22,13 @@
  * battery and come back blocking, which hangs UFS and the GPU. pKVM restores
  * them on resume; do the same.
  *
+ * The EH (Emerald Hill, zram lz77eh) S2MPU is in the same position but its
+ * node has neither power-domains nor always-on, so it is matched by node name
+ * (s2mpu_eh). Left alone it comes back blocking after deep sleep and every
+ * EH decompression stays PENDING. The EH driver keeps pd-eh powered (it holds
+ * a runtime PM reference from probe), so touching it in resume_early is safe;
+ * revisit if eh.ko is ever made optional.
+ *
  * Other S2MPUs outside a power domain keep what the bootloader or their
  * master's driver sets up (GSA, HSI0), so they are bound and left alone.
  * Registers aren't requested here, as those drivers map them too.

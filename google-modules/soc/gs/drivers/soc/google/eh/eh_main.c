@@ -198,7 +198,7 @@ static void eh_sync_exit(struct eh_device *eh_dev)
 #define EH_SYNC_MAX_SPINS	(1U << 20)
 
 static bool eh_serialize_decomp;
-module_param_named(serialize_decomp, eh_serialize_decomp, bool, 0644);
+module_param_named(serialize_decomp, eh_serialize_decomp, bool, 0444);
 MODULE_PARM_DESC(serialize_decomp,
 		 "Debug: run all decompressions through DCMD slot 0 under one lock");
 
@@ -304,7 +304,7 @@ static inline unsigned long eh_read_dcmd_status(struct eh_device *eh_dev,
 	unsigned long status;
 
 #ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	status = READ_ONCE(eh_dev->decompr_status[index]);
+	status = READ_ONCE(eh_dev->decompr_status[index].val);
 #else
 	status = readq(eh_dev->regs + EH_REG_DCMD_DEST(index));
 #endif
@@ -1235,9 +1235,9 @@ static void eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 	writeq_relaxed(csize_data, eh_dev->regs + EH_REG_DCMD_CSIZE(index));
 
 #ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	eh_dev->decompr_status[index] = EH_DCMD_PENDING
+	eh_dev->decompr_status[index].val = EH_DCMD_PENDING
 					<< EH_DCMD_DEST_STATUS_SHIFT;
-	writeq_relaxed(1UL << 63 | virt_to_phys(&eh_dev->decompr_status[index]),
+	writeq_relaxed(1UL << 63 | virt_to_phys(&eh_dev->decompr_status[index].val),
 		       eh_dev->regs + EH_REG_DCMD_RES(index));
 #endif
 
@@ -1301,6 +1301,16 @@ int eh_compress_page_sync(struct eh_device *eh_dev, struct page *page,
 		return 0;
 
 	spin_lock(&eh_dev->fifo_prod_lock);
+
+	/*
+	 * CPUs that queued on the lock before another CPU timed out would each
+	 * wait out their own timeout; re-check now that we own the FIFO.
+	 */
+	if (time_before(jiffies, READ_ONCE(eh_dev->fault_until))) {
+		spin_unlock(&eh_dev->fifo_prod_lock);
+		eh_sync_exit(eh_dev);
+		return 0;
+	}
 
 	write_idx = fifo_write_index(eh_dev);
 	desc = eh_descriptor(eh_dev, write_idx);
@@ -1533,6 +1543,8 @@ static int eh_of_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto put_disable_clk;
 	}
+	/* decompr_status[] slots are cacheline-aligned relative to eh_dev */
+	WARN_ON_ONCE(!IS_ALIGNED((unsigned long)eh_dev, L1_CACHE_BYTES));
 
 	ret = eh_init(&pdev->dev, eh_dev, eh_default_fifo_size, mem->start,
 		      irqs[0], irqs[1], quirks);

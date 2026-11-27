@@ -20,6 +20,13 @@ struct eh_completion {
 
 #define EH_MAX_DCMD 8
 
+#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
+/* One cache line per slot: the HW writes it while the owning CPU polls it. */
+struct eh_dcmd_status_slot {
+	unsigned long val;
+} ____cacheline_aligned;
+#endif
+
 #define EH_QUIRK_IGNORE_GCTRL_RESET BIT(0)
 
 struct eh_sw_fifo {
@@ -65,7 +72,7 @@ struct eh_device {
 	void **compr_buffers;
 
 #ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	unsigned long decompr_status[EH_MAX_DCMD];
+	struct eh_dcmd_status_slot decompr_status[EH_MAX_DCMD];
 #endif
 	/* Array of pre-allocated bounce buffers for decompression */
 	unsigned long __percpu *bounce_buffer;
