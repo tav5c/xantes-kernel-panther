@@ -7,18 +7,18 @@ kernel (`Image` + all 342 `.ko` modules).
 
 | Item | Value |
 | --- | --- |
-| Source tree | `/home/tav/.kbuild/yaap12-tree` (symlinked at `tree/`, branch `xantes`, tag `6.12.93-xantes` / `0d58ab348`) |
-| Build output | `/home/tav/.kbuild/yaap12-out` (symlinked at `out/`) |
-| Compiler | `/home/tav/tools/yaap-toolchain/bin/clang` (clang 19.0.1 r536225), `LLVM=1 LLVM_IAS=1` |
+| Source tree | `$HOME/.kbuild/yaap12-tree` (symlinked at `tree/`, branch `xantes`, tag `6.12.93-xantes` / `0d58ab348`) |
+| Build output | `$HOME/.kbuild/yaap12-out` (symlinked at `out/`) |
+| Compiler | `$HOME/tools/yaap-toolchain/bin/clang` (clang 19.0.1 r536225), `LLVM=1 LLVM_IAS=1` |
 | Base images | `pack-base/` (stock YAAP 17 `boot.img`, `vendor_kernel_boot.img`, `vendor_dlkm.img`, `system_dlkm.img`, `vbmeta.img`) |
 
-> Keep build paths space-free (`/home/tav/.kbuild/`); Linux Kbuild breaks on spaces in `O=` / `srctree`.
+> Keep build paths space-free (`$HOME/.kbuild/`); Linux Kbuild breaks on spaces in `O=` / `srctree`.
 
 ## 2. Configure & build
 
 ```bash
-T612="/home/tav/.kbuild/yaap12-tree"
-OUT="/home/tav/.kbuild/yaap12-out"
+T612="$HOME/.kbuild/yaap12-tree"
+OUT="$HOME/.kbuild/yaap12-out"
 
 # If starting fresh from saved config:
 mkdir -p "$OUT"
@@ -38,11 +38,11 @@ lz4 -l -12 --favor-decSpeed -f \
 ## 3. Repack all flashable images
 
 ```bash
-PROJ="/home/tav/Projects/androidGibberish/xantes-kernel-6.12"
+PROJ="$HOME/Projects/androidGibberish/xantes-kernel-6.12"
 
 bash "$PROJ/build/pack-r10.sh"
-cp -v /home/tav/.kbuild/yaap12-r10-pack/out/{boot,vendor_kernel_boot,vendor_dlkm,system_dlkm,vbmeta}.img \
-      /home/tav/.kbuild/yaap12-r10-pack/out/SHA256SUMS "$PROJ/images/"
+cp -v $HOME/.kbuild/yaap12-r10-pack/out/{boot,vendor_kernel_boot,vendor_dlkm,system_dlkm,vbmeta}.img \
+      $HOME/.kbuild/yaap12-r10-pack/out/SHA256SUMS "$PROJ/images/"
 ```
 
 `pack-r10.sh`:
@@ -54,7 +54,7 @@ cp -v /home/tav/.kbuild/yaap12-r10-pack/out/{boot,vendor_kernel_boot,vendor_dlkm
 ## 4. Flash
 
 ```bash
-IMG="/home/tav/Projects/androidGibberish/xantes-kernel-6.12/images"
+IMG="$HOME/Projects/androidGibberish/xantes-kernel-6.12/images"
 
 # Bootloader:
 adb reboot bootloader

@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
-PROJ="/home/tav/Projects/androidGibberish/xantes-kernel-6.12"
-OUT_K="/home/tav/.kbuild/yaap12-out"
-WORK="/home/tav/.kbuild/yaap12-r10-pack"
-STRIP="/home/tav/tools/yaap-toolchain/bin/llvm-strip"
+PROJ="$HOME/Projects/androidGibberish/xantes-kernel-6.12"
+OUT_K="$HOME/.kbuild/yaap12-out"
+WORK="$HOME/.kbuild/yaap12-r10-pack"
+STRIP="$HOME/tools/yaap-toolchain/bin/llvm-strip"
 
 rm -rf "$WORK/ko" "$WORK/vkb_work" "$WORK/mnt" "$WORK/out"
 mkdir -p "$WORK/ko" "$WORK/vkb_work" "$WORK/mnt" "$WORK/out"

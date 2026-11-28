@@ -13,7 +13,7 @@ Release images: `images/` (canonical 6-partition set + `SHA256SUMS`).
 ## Changelog (r8 → r10-final)
 
 ### r8 (2026-11-25) — Unlocked full-module bringup on crDroid 17
-- Moved `tree` and `out` to `/home/tav/.kbuild/` (space-free); built unlocked ThinLTO `Image` + all 342 `.ko`s in-tree.
+- Moved `tree` and `out` to `$HOME/.kbuild/` (space-free); built unlocked ThinLTO `Image` + all 342 `.ko`s in-tree.
 - Confirmed exact Mali DDK match (`1.5 Valhall-"r54p3-00eac0"`) between crDroid 17 and YAAP 17; booted cleanly with YAAP 17 `dtbo.img` + repacked 6-partition set (+175 MB usable RAM, 0 SELinux AVC denials).
 
 ### r9 (2026-11-25, `020e572b5`) — Hybrid Mount VFS, `lz77eh`, `lz4hc`, fixes
