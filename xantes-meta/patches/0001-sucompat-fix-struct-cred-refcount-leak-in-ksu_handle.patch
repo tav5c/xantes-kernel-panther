@@ -1,0 +1,26 @@
+From 4a053d9bdd8adb7c111030adfad8651ca98c5820 Mon Sep 17 00:00:00 2001
+From: tav <tav@localhost>
+Date: Thu, 26 Nov 2026 21:17:55 +0100
+Subject: [PATCH] sucompat: fix struct cred refcount leak in
+ ksu_handle_execveat_init
+
+---
+ kernel/feature/sucompat.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index c78f90e..e6c52c8 100755
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -125,7 +125,7 @@ int ksu_handle_execveat_init(struct filename *filename,
+     if (current->pid == 1)
+         return -EINVAL;
+ 
+-    if (!is_init(get_current_cred()))
++    if (!is_init(current_cred()))
+         return -EINVAL;
+ 
+     if (unlikely(!strcmp(filename->name, KSUD_PATH))) {
+-- 
+2.56.1
+
