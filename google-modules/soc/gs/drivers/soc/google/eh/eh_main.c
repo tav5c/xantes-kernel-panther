@@ -804,7 +804,10 @@ static int eh_comp_thread(void *data)
 		int ret;
 		bool slept = false;
 
+		cpu_latency_qos_update_request(&eh_dev->pm_qos_req,
+					       PM_QOS_DEFAULT_VALUE);
 		wait_event_freezable(eh_dev->comp_wq, ready_to_run(eh_dev, &slept));
+		cpu_latency_qos_update_request(&eh_dev->pm_qos_req, 100);
 
 		/*
 		 * The condition check above is racy so the schedule
@@ -870,10 +873,14 @@ static int eh_sw_init(struct eh_device *eh_dev, int error_irq, int comp_irq)
 	atomic_set(&eh_dev->nr_request, 0);
 	init_waitqueue_head(&eh_dev->comp_wq);
 
+	eh_dev->pm_qos_req.type = PM_QOS_REQ_AFFINE_IRQ;
+	eh_dev->pm_qos_req.irq = eh_dev->comp_irq;
+	cpu_latency_qos_add_request(&eh_dev->pm_qos_req, PM_QOS_DEFAULT_VALUE);
+
 	eh_dev->comp_thread = kthread_run(eh_comp_thread, eh_dev, "eh_comp_thread");
 	if (IS_ERR(eh_dev->comp_thread)) {
 		ret = PTR_ERR(eh_dev->comp_thread);
-		goto free_error_irq;
+		goto remove_pm_qos;
 	}
 
 	spin_lock(&eh_dev_list_lock);
@@ -882,6 +889,8 @@ static int eh_sw_init(struct eh_device *eh_dev, int error_irq, int comp_irq)
 
 	return 0;
 
+remove_pm_qos:
+	cpu_latency_qos_remove_request(&eh_dev->pm_qos_req);
 free_error_irq:
 	free_irq(eh_dev->error_irq, eh_dev);
 free_comp_irq:
@@ -1033,6 +1042,7 @@ static void eh_sw_deinit(struct eh_device *eh_dev)
 		kthread_stop(eh_dev->comp_thread);
 		eh_dev->comp_thread = NULL;
 	}
+	cpu_latency_qos_remove_request(&eh_dev->pm_qos_req);
 }
 
 /* Initialize HW related stuff */

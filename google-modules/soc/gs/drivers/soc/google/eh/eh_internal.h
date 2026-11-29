@@ -10,6 +10,7 @@
 
 #include <linux/eh.h>
 #include "eh_regs.h"
+#include <linux/pm_qos.h>
 #include <linux/spinlock_types.h>
 #include <linux/wait.h>
 #include <linux/kobject.h>
@@ -124,5 +125,7 @@ struct eh_device {
 	atomic_t dumped;
 	/* serialize CPUs that share a DCMD slot when slots < nr_cpu_ids */
 	spinlock_t dcmd_lock[EH_MAX_DCMD];
+
+	struct pm_qos_request pm_qos_req;
 };
 #endif
