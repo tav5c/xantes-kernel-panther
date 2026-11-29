@@ -48,7 +48,8 @@ void pin_kill(struct fs_pin *p)
 		rcu_read_unlock();
 		return;
 	}
-	init_wait_func(&wait, pin_kill_wake_function);
+	init_wait(&wait);
+	wait.func = pin_kill_wake_function;
 	spin_lock_irq(&p->wait.lock);
 	if (likely(!p->done)) {
 		p->done = -1;
