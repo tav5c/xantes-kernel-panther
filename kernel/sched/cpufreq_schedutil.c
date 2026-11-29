@@ -248,7 +248,7 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				  unsigned long util, unsigned long max)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int freq;
+	unsigned int freq, idx, l_freq, h_freq;
 	unsigned long next_freq = 0;
 
 	freq = get_capacity_ref_freq(policy);
@@ -263,7 +263,24 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 		return sg_policy->next_freq;
 
 	sg_policy->cached_raw_freq = freq;
-	return cpufreq_driver_resolve_freq(policy, freq);
+
+	/*
+	 * Schedutil targets an 80 % tipping point without regard to how big the
+	 * gap between adjacent OPPs is. Prefer the step BELOW the target when
+	 * the target is <20 % above it to avoid wasting energy on large OPP gaps.
+	 * (Sultan df2778912806)
+	 */
+	l_freq = cpufreq_driver_resolve_freq(policy, freq);
+	idx = cpufreq_frequency_table_target(policy, freq, CPUFREQ_RELATION_H);
+	h_freq = policy->freq_table[idx].frequency;
+	h_freq = clamp(h_freq, policy->min, policy->max);
+	if (l_freq <= h_freq || l_freq == policy->min)
+		return l_freq;
+
+	if (mult_frac(100, freq - h_freq, h_freq) < 20)
+		return h_freq;
+
+	return l_freq;
 }
 
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
@@ -414,37 +431,12 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 	return (sg_cpu->iowait_boost * max_cap) >> SCHED_CAPACITY_SHIFT;
 }
 
-#ifdef CONFIG_NO_HZ_COMMON
-static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
-{
-	unsigned long idle_calls;
-	bool ret;
-
-	/*
-	 * The heuristics in this function is for the fair class. For SCX, the
-	 * performance target comes directly from the BPF scheduler. Let's just
-	 * follow it.
-	 */
-	if (scx_switched_all())
-		return false;
-
-	/* if capped by uclamp_max, always update to be in compliance */
-	if (uclamp_rq_is_capped(cpu_rq(sg_cpu->cpu)))
-		return false;
-
-	/*
-	 * Maintain the frequency if the CPU has not been idle recently, as
-	 * reduction is likely to be premature.
-	 */
-	idle_calls = tick_nohz_get_idle_calls_cpu(sg_cpu->cpu);
-	ret = idle_calls == sg_cpu->saved_idle_calls;
-
-	sg_cpu->saved_idle_calls = idle_calls;
-	return ret;
-}
-#else
+/*
+ * Do not hold a CPU's frequency high until it idles: the CPU clock is already
+ * gated in shallow idle states and rate_limit already prevents thrashing.
+ * (Sultan e57e985e1c8c, adapted for 6.12 sugov_hold_freq)
+ */
 static inline bool sugov_hold_freq(struct sugov_cpu *sg_cpu) { return false; }
-#endif /* CONFIG_NO_HZ_COMMON */
 
 /*
  * Make sugov_should_update_freq() ignore the rate limit when DL

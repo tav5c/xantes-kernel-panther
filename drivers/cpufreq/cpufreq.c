@@ -823,6 +823,17 @@ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
 	if (ret != 1)
 		return -EINVAL;
 
+#if defined(CONFIG_SOC_GOOGLE) && \
+	(IS_ENABLED(CONFIG_SCHED_CASS) || !IS_ENABLED(CONFIG_VH_SCHED))
+	/*
+	 * sched_pixel is not registered when CASS is in charge or vh_sched is
+	 * absent, but Android userspace still asks for it by name. Reroute the
+	 * request to schedutil instead of failing with -EINVAL. (Sultan 16561aaebbad)
+	 */
+	if (!strcmp(str_governor, "sched_pixel"))
+		strcpy(str_governor, "schedutil");
+#endif
+
 	if (cpufreq_driver->setpolicy) {
 		unsigned int new_pol;
 
