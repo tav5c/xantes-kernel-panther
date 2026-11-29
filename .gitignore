@@ -16,11 +16,11 @@
 .*.cmd
 *.d
 .tmp_*
-vmlinux*
-System.map
-Module.symvers
-modules.builtin*
-modules.order
+/vmlinux*
+/System.map
+/Module.symvers
+/modules.builtin*
+/modules.order
 include/config/
 include/generated/
 include/ksym/
