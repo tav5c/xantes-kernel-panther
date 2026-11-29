@@ -1237,7 +1237,7 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	otg_set_peripheral(&exynos->dotg->otg, exynos->dwc->gadget);
 
 	/* disconnect gadget in probe */
-	usb_udc_vbus_handler(exynos->dwc->gadget, false);
+	dwc3_otg_gadget_handler(exynos->dwc->gadget, false);
 
 	/*
 	 * To avoid missing notification in kernel booting check extcon

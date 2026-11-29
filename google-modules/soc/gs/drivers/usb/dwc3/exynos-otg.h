@@ -123,6 +123,7 @@ int dwc3_exynos_otg_init(struct dwc3 *dwc, struct dwc3_exynos *exynos);
 void dwc3_exynos_otg_exit(struct dwc3 *dwc, struct dwc3_exynos *exynos);
 int dwc3_otg_start(struct dwc3 *dwc, struct dwc3_exynos *exynos);
 void dwc3_otg_stop(struct dwc3 *dwc, struct dwc3_exynos *exynos);
+void dwc3_otg_gadget_handler(struct usb_gadget *gadget, bool status);
 int dwc3_otg_usb_recovery_reconn(struct dwc3_exynos *exynos);
 bool dwc3_otg_check_usb_suspend(struct dwc3_exynos *exynos);
 bool dwc3_otg_check_usb_activity(struct dwc3_exynos *exynos);

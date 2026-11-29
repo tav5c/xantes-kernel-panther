@@ -388,8 +388,8 @@ static int exynos_pd_suspend_late(struct device *dev)
 
 	/* Suspend callback function might be registered if necessary */
 	if (pd->always_on) {
-		pd->genpd.flags = 0;
-		dev_info(dev, "genpd.flags set to 0\n");
+		pd->genpd.flags &= ~GENPD_FLAG_ALWAYS_ON;
+		dev_info(dev, "genpd always-on flag cleared\n");
 	}
 
 	pr_debug("%s: %s is %s\n", __func__, pd->name,

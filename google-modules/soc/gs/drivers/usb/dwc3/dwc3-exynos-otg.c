@@ -241,6 +241,32 @@ void dwc3_otg_pm_ctrl(struct dwc3 *dwc, int onoff)
 	}
 }
 
+/**
+ * dwc3_otg_gadget_handler - updates the udc core vbus status, and connects or
+ * disconnects gadget synchronously
+ * @gadget: The gadget experiencing the vbus change
+ * @status: The vbus status
+ *
+ * The standard usb_udc_vbus_handler() connects or disconnects the gadget
+ * asynchronously based on vbus status. This can create a short window where the
+ * power domain is entirely powered off, but a subsequent attempt to disconnect
+ * the gadget (which tries to disable an endpoint) still occurs, causing a fatal
+ * error.
+ *
+ * This handler calls usb_udc_vbus_handler(), which updates vbus status and
+ * queues async work, and then immediately connects or disconnects gadget. The
+ * resulting double invocation of gadget connection or disconnection is fine due
+ * to internal locking, and the second call simply becomes a no-op.
+ */
+void dwc3_otg_gadget_handler(struct usb_gadget *gadget, bool status)
+{
+	usb_udc_vbus_handler(gadget, status);
+	if (status)
+		usb_gadget_connect(gadget);
+	else
+		usb_gadget_disconnect(gadget);
+}
+
 /*
  * owner 0 - USB
  * owner 1 - DP
@@ -568,7 +594,7 @@ static int dwc3_otg_start_gadget(struct otg_fsm *fsm, int on)
 		}
 
 		/* connect gadget */
-		usb_udc_vbus_handler(dwc->gadget, true);
+		dwc3_otg_gadget_handler(dwc->gadget, true);
 
 		exynos->gadget_state = true;
 		dwc3_otg_set_peripheral_mode(dotg);
@@ -583,7 +609,7 @@ static int dwc3_otg_start_gadget(struct otg_fsm *fsm, int on)
 		del_timer_sync(&exynos->usb_connect_timer);
 
 		/* disconnect gadget */
-		usb_udc_vbus_handler(dwc->gadget, false);
+		dwc3_otg_gadget_handler(dwc->gadget, false);
 
 		if (exynos->config.is_not_vbus_pad && exynos_pd_hsi0_get_ldo_status() &&
 				!dotg->in_shutdown)
