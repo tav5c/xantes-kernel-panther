@@ -1028,6 +1028,13 @@ static void eh_hw_deinit(struct eh_device *eh_dev)
 
 static void eh_sw_deinit(struct eh_device *eh_dev)
 {
+	if (eh_dev->comp_thread) {
+		kthread_stop(eh_dev->comp_thread);
+		eh_dev->comp_thread = NULL;
+	}
+
+	cpu_latency_qos_remove_request(&eh_dev->pm_qos_req);
+
 	if (eh_dev->error_irq) {
 		free_irq(eh_dev->error_irq, eh_dev);
 		eh_dev->error_irq = 0;
@@ -1037,12 +1044,6 @@ static void eh_sw_deinit(struct eh_device *eh_dev)
 		free_irq(eh_dev->comp_irq, eh_dev);
 		eh_dev->comp_irq = 0;
 	}
-
-	if (eh_dev->comp_thread) {
-		kthread_stop(eh_dev->comp_thread);
-		eh_dev->comp_thread = NULL;
-	}
-	cpu_latency_qos_remove_request(&eh_dev->pm_qos_req);
 }
 
 /* Initialize HW related stuff */

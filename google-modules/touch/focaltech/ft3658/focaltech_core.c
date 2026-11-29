@@ -3240,6 +3240,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 {
     FTS_FUNC_ENTER();
 
+    cpu_latency_qos_remove_request(&ts_data->pm_qos_req);
     free_irq(ts_data->irq, ts_data);
 
 #if FTS_POINT_REPORT_CHECK_EN
@@ -3282,8 +3283,6 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 
     if (ts_data->ts_workqueue)
         destroy_workqueue(ts_data->ts_workqueue);
-
-    cpu_latency_qos_remove_request(&ts_data->pm_qos_req);
 
 #if defined(CONFIG_FB)
     if (fb_unregister_client(&ts_data->fb_notif))
