@@ -841,13 +841,15 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
 	writel(i2c_ctl, i2c->regs + HSI2C_CTL);
 
 	if (operation_mode == HSI2C_INTERRUPT) {
-		unsigned int cpu = raw_smp_processor_id();
-
 		i2c_int_en |= HSI2C_INT_CHK_TRANS_STATE |
 			HSI2C_INT_TRANSFER_DONE;
 		writel(i2c_int_en, i2c->regs + HSI2C_INT_ENABLE);
 
-		irq_set_affinity_hint(i2c->irq, cpumask_of(cpu));
+		if (IS_ENABLED(CONFIG_SOC_GS201) || !IS_ENABLED(CONFIG_IRQ_SBALANCE)) {
+			unsigned int cpu = raw_smp_processor_id();
+
+			irq_set_affinity_hint(i2c->irq, cpumask_of(cpu));
+		}
 		enable_irq(i2c->irq);
 	} else {
 		writel(HSI2C_INT_TRANSFER_DONE, i2c->regs + HSI2C_INT_ENABLE);
@@ -1304,7 +1306,12 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 		}
 
 		ret = devm_request_irq(&pdev->dev, i2c->irq, exynos5_i2c_irq,
-				       0, dev_name(&pdev->dev), i2c);
+#ifdef CONFIG_SOC_GS201
+				       IRQF_NOBALANCING,
+#else
+				       0,
+#endif
+				       dev_name(&pdev->dev), i2c);
 		disable_irq(i2c->irq);
 
 		if (ret != 0) {
