@@ -1780,7 +1780,9 @@ static int kbase_pm_mcu_update_state(struct kbase_device *kbdev)
 			dev_dbg(kbdev->dev, "MCU state transition: %s to %s\n",
 				kbase_mcu_state_to_string(prev_state),
 				kbase_mcu_state_to_string(backend->mcu_state));
+#ifdef CONFIG_MALI_GATOR_SUPPORT
 			trace_mali_pm_mcu_state(prev_state, backend->mcu_state);
+#endif
 			kbase_ktrace_log_mcu_state(kbdev, backend->mcu_state);
 			KBASE_TLSTREAM_TL_KBASE_DEVICE_MCU_STATE(kbdev, kbdev->id,
 								 backend->mcu_state);
@@ -2462,7 +2464,9 @@ static int kbase_pm_l2_update_state(struct kbase_device *kbdev)
 			dev_dbg(kbdev->dev, "L2 state transition: %s to %s\n",
 				kbase_l2_core_state_to_string(prev_state),
 				kbase_l2_core_state_to_string(backend->l2_state));
+#ifdef CONFIG_MALI_GATOR_SUPPORT
 			trace_mali_pm_l2_state(prev_state, backend->l2_state);
+#endif
 #if IS_ENABLED(CONFIG_SOC_GS201)
 			if (!kbdev->pm.backend.invoke_poweroff_wait_wq_when_l2_off &&
 				backend->l2_state == KBASE_L2_OFF) {
