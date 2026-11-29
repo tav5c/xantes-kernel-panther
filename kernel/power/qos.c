@@ -34,6 +34,9 @@
 #include <linux/kernel.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
+#include <linux/cpuidle.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
 
 #include <linux/uaccess.h>
 #include <linux/export.h>
@@ -79,25 +82,87 @@ static void pm_qos_set_value(struct pm_qos_constraints *c, s32 value)
 	WRITE_ONCE(c->target_value, value);
 }
 
-/**
- * pm_qos_update_target - Update a list of PM QoS constraint requests.
- * @c: List of PM QoS requests.
- * @node: Target list entry.
- * @action: Action to carry out (add, update or remove).
- * @value: New request value for the target list entry.
- *
- * Update the given list of PM QoS constraint requests, @c, by carrying an
- * @action involving the @node list entry and @value on it.
- *
- * The recognized values of @action are PM_QOS_ADD_REQ (store @value in @node
- * and add it to the list), PM_QOS_UPDATE_REQ (remove @node from the list, store
- * @value in it and add it to the list again), and PM_QOS_REMOVE_REQ (remove
- * @node from the list, ignore @value).
- *
- * Return: 1 if the aggregate constraint value has changed, 0  otherwise.
- */
-int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *node,
-			 enum pm_qos_req_action action, int value)
+#define CPUMASK_ALL GENMASK(NR_CPUS - 1, 0)
+
+#ifdef CONFIG_CPU_IDLE
+static bool pm_qos_is_cpu_latency(struct pm_qos_constraints *c);
+#else
+static inline bool pm_qos_is_cpu_latency(struct pm_qos_constraints *c)
+{
+	return false;
+}
+#endif
+
+static void pm_qos_set_value_for_cpus(struct pm_qos_request *new_req,
+				      struct pm_qos_constraints *c,
+				      unsigned long *cpus,
+				      unsigned long new_cpus,
+				      enum pm_qos_req_action new_action)
+{
+	struct pm_qos_request *req;
+	unsigned long new_req_cpus;
+	int cpu;
+
+	/* This request might not be for CPU latency */
+	if (!pm_qos_is_cpu_latency(c))
+		return;
+
+	if (new_cpus) {
+		/* cpus_affine changed, so the old CPUs need to be refreshed */
+		new_req_cpus = new_req->cpus_affine | new_cpus;
+		new_req->cpus_affine = new_cpus;
+	} else {
+		new_req_cpus = new_req->cpus_affine;
+	}
+
+	if (new_action != PM_QOS_REMOVE_REQ && !new_cpus) {
+		bool changed = false;
+
+		for_each_set_bit(cpu, &new_req_cpus, nr_cpu_ids) {
+			if (c->target_per_cpu[cpu] != new_req->node.prio) {
+				changed = true;
+				break;
+			}
+		}
+
+		if (!changed)
+			return;
+	}
+
+	plist_for_each_entry(req, &c->list, node) {
+		unsigned long affected_cpus;
+
+		affected_cpus = req->cpus_affine & new_req_cpus;
+		if (!affected_cpus)
+			continue;
+
+		for_each_set_bit(cpu, &affected_cpus, nr_cpu_ids) {
+			if (c->target_per_cpu[cpu] != req->node.prio) {
+				c->target_per_cpu[cpu] = req->node.prio;
+				if (cpus)
+					*cpus |= BIT(cpu);
+			}
+		}
+
+		if (!(new_req_cpus &= ~affected_cpus))
+			return;
+	}
+
+	for_each_set_bit(cpu, &new_req_cpus, nr_cpu_ids) {
+		if (c->target_per_cpu[cpu] != PM_QOS_CPU_LATENCY_DEFAULT_VALUE) {
+			c->target_per_cpu[cpu] = PM_QOS_CPU_LATENCY_DEFAULT_VALUE;
+			if (cpus)
+				*cpus |= BIT(cpu);
+		}
+	}
+}
+
+static int pm_qos_update_target_cpus(struct pm_qos_constraints *c,
+				     struct plist_node *node,
+				     enum pm_qos_req_action action, int value,
+				     unsigned long *cpus,
+				     unsigned long new_cpus,
+				     bool preserve_prio)
 {
 	int prev_value, curr_value, new_value;
 	unsigned long flags;
@@ -105,7 +170,9 @@ int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *node,
 	spin_lock_irqsave(&pm_qos_lock, flags);
 
 	prev_value = pm_qos_get_value(c);
-	if (value == PM_QOS_DEFAULT_VALUE)
+	if (preserve_prio)
+		new_value = node->prio;
+	else if (value == PM_QOS_DEFAULT_VALUE)
 		new_value = c->default_value;
 	else
 		new_value = value;
@@ -132,6 +199,9 @@ int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *node,
 
 	curr_value = pm_qos_get_value(c);
 	pm_qos_set_value(c, curr_value);
+	if (pm_qos_is_cpu_latency(c))
+		pm_qos_set_value_for_cpus(container_of(node, struct pm_qos_request, node),
+					  c, cpus, new_cpus, action);
 
 	spin_unlock_irqrestore(&pm_qos_lock, flags);
 
@@ -144,6 +214,29 @@ int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *node,
 		blocking_notifier_call_chain(c->notifiers, curr_value, NULL);
 
 	return 1;
+}
+
+/**
+ * pm_qos_update_target - Update a list of PM QoS constraint requests.
+ * @c: List of PM QoS requests.
+ * @node: Target list entry.
+ * @action: Action to carry out (add, update or remove).
+ * @value: New request value for the target list entry.
+ *
+ * Update the given list of PM QoS constraint requests, @c, by carrying an
+ * @action involving the @node list entry and @value on it.
+ *
+ * The recognized values of @action are PM_QOS_ADD_REQ (store @value in @node
+ * and add it to the list), PM_QOS_UPDATE_REQ (remove @node from the list, store
+ * @value in it and add it to the list again), and PM_QOS_REMOVE_REQ (remove
+ * @node from the list, ignore @value).
+ *
+ * Return: 1 if the aggregate constraint value has changed, 0  otherwise.
+ */
+int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *node,
+			 enum pm_qos_req_action action, int value)
+{
+	return pm_qos_update_target_cpus(c, node, action, value, NULL, 0, false);
 }
 
 /**
@@ -216,10 +309,17 @@ bool pm_qos_update_flags(struct pm_qos_flags *pqf,
 static struct pm_qos_constraints cpu_latency_constraints = {
 	.list = PLIST_HEAD_INIT(cpu_latency_constraints.list),
 	.target_value = PM_QOS_CPU_LATENCY_DEFAULT_VALUE,
+	.target_per_cpu = { [0 ... (NR_CPUS - 1)] =
+				PM_QOS_CPU_LATENCY_DEFAULT_VALUE },
 	.default_value = PM_QOS_CPU_LATENCY_DEFAULT_VALUE,
 	.no_constraint_value = PM_QOS_CPU_LATENCY_DEFAULT_VALUE,
 	.type = PM_QOS_MIN,
 };
+
+static bool pm_qos_is_cpu_latency(struct pm_qos_constraints *c)
+{
+	return c == &cpu_latency_constraints;
+}
 
 static inline bool cpu_latency_qos_value_invalid(s32 value)
 {
@@ -227,11 +327,12 @@ static inline bool cpu_latency_qos_value_invalid(s32 value)
 }
 
 /**
- * cpu_latency_qos_limit - Return current system-wide CPU latency QoS limit.
+ * cpu_latency_qos_limit - Return current CPU latency QoS limit for @cpu.
+ * @cpu: Target CPU
  */
-s32 cpu_latency_qos_limit(void)
+s32 cpu_latency_qos_limit(int cpu)
 {
-	return pm_qos_read_value(&cpu_latency_constraints);
+	return READ_ONCE(cpu_latency_constraints.target_per_cpu[cpu]);
 }
 
 /**
@@ -250,10 +351,45 @@ EXPORT_SYMBOL_GPL(cpu_latency_qos_request_active);
 static void cpu_latency_qos_apply(struct pm_qos_request *req,
 				  enum pm_qos_req_action action, s32 value)
 {
-	int ret = pm_qos_update_target(req->qos, &req->node, action, value);
-	if (ret > 0)
-		wake_up_all_idle_cpus();
+	unsigned long cpus = 0;
+
+	pm_qos_update_target_cpus(req->qos, &req->node, action, value,
+				  &cpus, 0, false);
+	if (cpus)
+		cpuidle_wake_idle_cpus(cpus);
 }
+
+#ifdef CONFIG_SMP
+static void cpu_pm_qos_irq_release(struct kref *ref)
+{
+	struct irq_affinity_notify *notify = container_of(ref,
+					struct irq_affinity_notify, kref);
+	struct pm_qos_request *req = container_of(notify,
+					struct pm_qos_request, irq_notify);
+	struct pm_qos_constraints *c = &cpu_latency_constraints;
+	unsigned long cpus = 0;
+
+	pm_qos_update_target_cpus(c, &req->node, PM_QOS_UPDATE_REQ,
+				  c->default_value, &cpus, CPUMASK_ALL, false);
+	if (cpus)
+		cpuidle_wake_idle_cpus(cpus);
+}
+
+static void cpu_pm_qos_irq_notify(struct irq_affinity_notify *notify,
+				  const cpumask_t *mask)
+{
+	struct pm_qos_request *req = container_of(notify,
+					struct pm_qos_request, irq_notify);
+	struct pm_qos_constraints *c = &cpu_latency_constraints;
+	unsigned long cpus = 0;
+
+	pm_qos_update_target_cpus(c, &req->node, PM_QOS_UPDATE_REQ,
+				  0, &cpus, *cpumask_bits(mask) & CPUMASK_ALL,
+				  true);
+	if (cpus)
+		cpuidle_wake_idle_cpus(cpus);
+}
+#endif
 
 /**
  * cpu_latency_qos_add_request - Add new CPU latency QoS request.
@@ -277,10 +413,69 @@ void cpu_latency_qos_add_request(struct pm_qos_request *req, s32 value)
 		return;
 	}
 
+	switch (req->type) {
+	case PM_QOS_REQ_AFFINE_CORES:
+		if (!(req->cpus_affine & CPUMASK_ALL)) {
+			req->cpus_affine = CPUMASK_ALL;
+			req->type = PM_QOS_REQ_ALL_CORES;
+			WARN(1, "Affine cores not set for request with affinity flag\n");
+		} else {
+			req->cpus_affine &= CPUMASK_ALL;
+		}
+		break;
+#ifdef CONFIG_SMP
+	case PM_QOS_REQ_AFFINE_IRQ:
+		if (irq_can_set_affinity(req->irq)) {
+			struct irq_desc *desc = irq_to_desc(req->irq);
+			unsigned long flags;
+
+			if (desc) {
+				raw_spin_lock_irqsave(&desc->lock, flags);
+				req->cpus_affine = *cpumask_bits(desc->irq_data.common->affinity) &
+						   CPUMASK_ALL;
+				raw_spin_unlock_irqrestore(&desc->lock, flags);
+				req->irq_notify.irq = req->irq;
+				req->irq_notify.notify = cpu_pm_qos_irq_notify;
+				req->irq_notify.release = cpu_pm_qos_irq_release;
+				break;
+			}
+		}
+		req->type = PM_QOS_REQ_ALL_CORES;
+		req->cpus_affine = CPUMASK_ALL;
+		WARN(1, "IRQ-%u not valid for request with affinity flag\n",
+		     req->irq);
+		break;
+#endif
+	default:
+		WARN(1, "Unknown request type %d\n", req->type);
+		fallthrough;
+	case PM_QOS_REQ_ALL_CORES:
+		req->cpus_affine = CPUMASK_ALL;
+		break;
+	}
+
 	trace_pm_qos_add_request(value);
 
 	req->qos = &cpu_latency_constraints;
 	cpu_latency_qos_apply(req, PM_QOS_ADD_REQ, value);
+
+#ifdef CONFIG_SMP
+	if (req->type == PM_QOS_REQ_AFFINE_IRQ) {
+		int ret = irq_set_affinity_notifier(req->irq, &req->irq_notify);
+
+		if (ret) {
+			unsigned long cpus = 0;
+
+			WARN(1, "IRQ affinity notify set failed\n");
+			req->type = PM_QOS_REQ_ALL_CORES;
+			pm_qos_update_target_cpus(&cpu_latency_constraints,
+						  &req->node, PM_QOS_UPDATE_REQ,
+						  value, &cpus, CPUMASK_ALL, false);
+			if (cpus)
+				cpuidle_wake_idle_cpus(cpus);
+		}
+	}
+#endif
 }
 EXPORT_SYMBOL_GPL(cpu_latency_qos_add_request);
 
@@ -295,6 +490,8 @@ EXPORT_SYMBOL_GPL(cpu_latency_qos_add_request);
  */
 void cpu_latency_qos_update_request(struct pm_qos_request *req, s32 new_value)
 {
+	s32 target;
+
 	if (!req || cpu_latency_qos_value_invalid(new_value))
 		return;
 
@@ -305,7 +502,9 @@ void cpu_latency_qos_update_request(struct pm_qos_request *req, s32 new_value)
 
 	trace_pm_qos_update_request(new_value);
 
-	if (new_value == req->node.prio)
+	target = (new_value == PM_QOS_DEFAULT_VALUE) ?
+		 cpu_latency_constraints.default_value : new_value;
+	if (target == req->node.prio)
 		return;
 
 	cpu_latency_qos_apply(req, PM_QOS_UPDATE_REQ, new_value);
@@ -331,6 +530,10 @@ void cpu_latency_qos_remove_request(struct pm_qos_request *req)
 
 	trace_pm_qos_remove_request(PM_QOS_DEFAULT_VALUE);
 
+#ifdef CONFIG_SMP
+	if (req->type == PM_QOS_REQ_AFFINE_IRQ)
+		irq_set_affinity_notifier(req->irq, NULL);
+#endif
 	cpu_latency_qos_apply(req, PM_QOS_REMOVE_REQ, PM_QOS_DEFAULT_VALUE);
 	memset(req, 0, sizeof(*req));
 }

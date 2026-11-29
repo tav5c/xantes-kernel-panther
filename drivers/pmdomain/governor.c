@@ -362,7 +362,7 @@ static bool cpu_power_down_ok(struct dev_pm_domain *pd)
 	if (!(genpd->flags & GENPD_FLAG_CPU_DOMAIN))
 		return true;
 
-	global_constraint = cpu_latency_qos_limit();
+	global_constraint = S32_MAX;
 	/*
 	 * Find the next wakeup for any of the online CPUs within the PM domain
 	 * and its subdomains. Note, we only need the genpd->cpus, as it already
@@ -370,6 +370,11 @@ static bool cpu_power_down_ok(struct dev_pm_domain *pd)
 	 */
 	domain_wakeup = ktime_set(KTIME_SEC_MAX, 0);
 	for_each_cpu_and(cpu, genpd->cpus, cpu_online_mask) {
+		int qos_req = cpu_latency_qos_limit(cpu);
+
+		if (qos_req < global_constraint)
+			global_constraint = qos_req;
+
 		dev = per_cpu(cpuidle_devices, cpu);
 		if (dev) {
 			next_hrtimer = READ_ONCE(dev->next_hrtimer);
