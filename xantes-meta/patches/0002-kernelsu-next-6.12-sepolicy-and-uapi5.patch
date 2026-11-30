@@ -1,0 +1,51 @@
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index f4e258b2..1e8ebb39 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -15,11 +15,6 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "ss/symtab.h"
+ 
+-#ifdef CONFIG_KSU_SUSFS
+-extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed);
+-extern int susfs_add_sus_type(const char *secctx, u32 type_value);
+-#endif // #ifdef CONFIG_KSU_SUSFS
+-
+ #define KSU_SUPPORT_ADD_TYPE
+ 
+ //////////////////////////////////////////////////////
+@@ -326,10 +321,6 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
+                 return false;
+         }
+ 
+-#ifdef CONFIG_KSU_SUSFS
+-        susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
+-#endif // #ifdef CONFIG_KSU_SUSFS
+-
+         if (invert) {
+             if (perm)
+                 node->datum.u.data &= ~(1U << (perm->value - 1));
+@@ -765,9 +756,6 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+         ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
+     }
+ 
+-#ifdef CONFIG_KSU_SUSFS
+-    susfs_add_sus_type(type_name, type->value);
+-#endif // #ifdef CONFIG_KSU_SUSFS
+     return true;
+ }
+ 
+diff --git a/uapi/supercall.h b/uapi/supercall.h
+index c42745d3..e3953d0d 100644
+--- a/uapi/supercall.h
++++ b/uapi/supercall.h
+@@ -11,7 +11,8 @@
+ // 4: add KSU_GET_INFO_FLAG_BUNDLED
+ // 5: add EVENT_SERVICES with a start/skip result
+ // 6: add KSU_IOCTL_LOOKUP_SYMBOLS and KSU_GET_INFO_FLAG_PREINIT; modules.rc and preinit may live under /metadata/vold/ksu
+-static const __u32 KERNEL_SU_UAPI_VERSION = 6;
++// Keep 5 for installed ksud (UAPI v5) compatibility; v5 ioctls are unchanged.
++static const __u32 KERNEL_SU_UAPI_VERSION = 5;
+ 
+ /* Magic numbers for reboot hook to install fd */
+ static const __u32 KSU_INSTALL_MAGIC1 = 0xDEADBEEF;

@@ -1,80 +1,78 @@
-# Build recipe — Pixel 7 (panther), Linux 6.12.93 (`6.12.93-xantes`)
+# Build Recipe — Pixel 7 (`panther`), Linux `6.12.93-xantes`
 
-Reproducible build & repack recipe for the unlocked full-module `6.12.93-xantes`
-kernel (`Image` + all 342 `.ko` modules).
+Reproducible build & repack recipe for the unlocked full-module **`6.12.93-xantes`** kernel (`Image` + all 342 `.ko` modules).
 
-## 1. Source tree & toolchain
+## 1. Source Tree & Toolchain
 
 | Item | Value |
 | --- | --- |
-| Source tree | `$HOME/.kbuild/yaap12-tree` (symlinked at `tree/`, branch `xantes`, tag `6.12.93-xantes` / `0d58ab348`) |
-| Build output | `$HOME/.kbuild/yaap12-out` (symlinked at `out/`) |
-| Compiler | `$HOME/tools/yaap-toolchain/bin/clang` (clang 19.0.1 r536225), `LLVM=1 LLVM_IAS=1` |
-| Base images | `pack-base/` (stock YAAP 17 `boot.img`, `vendor_kernel_boot.img`, `vendor_dlkm.img`, `system_dlkm.img`, `vbmeta.img`) |
+| Source tree | `$KSRC` (this repository, branch `xantes-6.12`) |
+| `KernelSU-Next` | `pershoot/KernelSU-Next` (`dev-susfs-selinux_hide` @ `321916d5`) + `xantes-meta/patches/*.patch` |
+| Build output | `$HOME/.kbuild/xantes-out` |
+| Compiler | AOSP/YAAP Clang (`LLVM=1 LLVM_IAS=1`) |
+| Base images | `$HOME/.kbuild/pack-base/` (`boot.img`, `vendor_kernel_boot.img`, `vendor_dlkm.img`, `system_dlkm.img`, `vbmeta.img`, `dtbo.img`) |
 
 > Keep build paths space-free (`$HOME/.kbuild/`); Linux Kbuild breaks on spaces in `O=` / `srctree`.
 
-## 2. Configure & build
+If setting up `KernelSU-Next/` fresh at commit `321916d5`:
+```bash
+git clone -b dev-susfs-selinux_hide https://github.com/pershoot/KernelSU-Next KernelSU-Next
+git -C KernelSU-Next checkout 321916d5
+git -C KernelSU-Next apply ../xantes-meta/patches/0001-sucompat-fix-struct-cred-refcount-leak-in-ksu_handle.patch
+git -C KernelSU-Next apply ../xantes-meta/patches/0002-kernelsu-next-6.12-sepolicy-and-uapi5.patch
+```
+
+## 2. Configure & Build
 
 ```bash
-T612="$HOME/.kbuild/yaap12-tree"
-OUT="$HOME/.kbuild/yaap12-out"
+KSRC="$HOME/Projects/androidGibberish/xantes-kernel-panther"
+KOUT="$HOME/.kbuild/xantes-out"
 
-# If starting fresh from saved config:
-mkdir -p "$OUT"
-cp config/out_r10_final.config "$OUT/.config"
+mkdir -p "$KOUT"
+cp "$KSRC/xantes-meta/config/xantes-6.12.93.config" "$KOUT/.config"
 
 # Full build (Image + all 342 modules):
-make -C "$T612" O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) olddefconfig Image modules
+make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) olddefconfig modules_prepare
+make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 Image modules
 
-# Compress Image to legacy LZ4 (magic 02 21 4c 18, max 19,898,368 B; -12 gives ~16.7 MB):
+# Compress Image to legacy LZ4 (magic 02 21 4c 18, max 19,898,368 B):
 lz4 -l -12 --favor-decSpeed -f \
-  "$OUT/arch/arm64/boot/Image" \
-  "$OUT/arch/arm64/boot/Image.legacy.lz4"
+  "$KOUT/arch/arm64/boot/Image" \
+  "$KOUT/arch/arm64/boot/Image.legacy.lz4"
 ```
 
-> Never run `make drivers/block/zram/zram.ko` standalone (`modpost` misses `zsmalloc` symbols); always run incremental `make modules`.
+> Never build individual `.ko` targets standalone (`modpost` misses `zsmalloc`/core symbols); always run `make modules`.
 
-## 3. Repack all flashable images
+## 3. Repack All Flashable Images
 
-```bash
-PROJ="$HOME/Projects/androidGibberish/xantes-kernel-6.12"
-
-bash "$PROJ/build/pack-r10.sh"
-cp -v $HOME/.kbuild/yaap12-r10-pack/out/{boot,vendor_kernel_boot,vendor_dlkm,system_dlkm,vbmeta}.img \
-      $HOME/.kbuild/yaap12-r10-pack/out/SHA256SUMS "$PROJ/images/"
-```
-
-`pack-r10.sh`:
-1. Strips all 342 `.ko` modules with `llvm-strip --strip-debug`.
-2. Splices `Image.legacy.lz4` into `pack-base/boot.img` via `build/splice-keep-tail.py` (preserving AVB tail).
-3. Replaces all 188/188 `.ko`s in `vendor_kernel_boot.img` ramdisk via `magiskboot`.
-4. Replaces 341/342 `.ko`s in `vendor_dlkm.img` and 98/99 `.ko`s in `system_dlkm.img` in-place on mounted ext4 (preserving SELinux xattrs; only unused `rust_binder.ko` stays stock) and verifies `e2fsck` clean.
+1. Strip all 342 built `.ko` modules with `llvm-strip --strip-debug`.
+2. Splice `Image.legacy.lz4` into `pack-base/boot.img` via [splice-keep-tail.py](file:///home/tav/Projects/androidGibberish/xantes-kernel-panther/xantes-meta/build/splice-keep-tail.py) (preserving the AVB tail from `19902464`).
+3. Replace all `188/188` `.ko` modules in `pack-base/vendor_kernel_boot.img` ramdisk via `magiskboot` + `cpio`.
+4. Replace `341/342` `.ko` modules in `pack-base/vendor_dlkm.img` and `98/99` `.ko` modules in `pack-base/system_dlkm.img` (preserving `0644`, `0:0`, and `security.selinux` xattrs via `debugfs` or loop mount; stock `rust_binder.ko` is kept), resize with `resize2fs -M`, and verify `e2fsck -f -n` clean.
 
 ## 4. Flash
 
 ```bash
-IMG="$HOME/Projects/androidGibberish/xantes-kernel-6.12/images"
+# 1. Verify checksums
+sha256sum -c SHA256SUMS
 
-# Bootloader:
+# 2. Bootloader stage
 adb reboot bootloader
-fastboot flash --disable-verity --disable-verification vbmeta "$IMG/vbmeta.img"
-fastboot flash dtbo "$IMG/dtbo.img"
-fastboot flash boot "$IMG/boot.img"
-fastboot flash vendor_kernel_boot "$IMG/vendor_kernel_boot.img"
+fastboot flash --disable-verity --disable-verification vbmeta_a vbmeta.img
+fastboot flash boot_a boot.img
+fastboot flash vendor_kernel_boot_a vendor_kernel_boot.img
 fastboot reboot fastboot
 
-# fastbootd (dynamic partitions):
-fastboot flash vendor_dlkm "$IMG/vendor_dlkm.img"
-fastboot flash system_dlkm "$IMG/system_dlkm.img"
+# 3. Userspace fastbootd (or OrangeFox recovery ADB via lptools map + dd)
+fastboot flash vendor_dlkm_a vendor_dlkm.img
+fastboot flash system_dlkm_a system_dlkm.img
 fastboot reboot
 ```
 
-*(If only `.ko` modules changed, skip `vbmeta`, `dtbo`, and `boot`.)*
-
-## 5. Key config invariants
-- Keep `CONFIG_SCHED_DEBUG=y` (`vh_sched/init.c:612` requires `sched_feat_keys`), `CONFIG_SCHEDSTATS=n`.
-- Keep `CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y` (used by userspace tuning module).
-- Keep `CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY=y`, `CONFIG_ZRAM_BACKEND_LZ77EH=y`, and `CONFIG_S2MPU_PASSTHROUGH=m` (with `s2mpu_eh` resume fix in `s2mpu-passthrough.c`).
-- Keep `CONFIG_IRQ_SBALANCE=y` (`POLL_MSEC=250`, `THRESH=250`, `EXCLUDE_CPUS="6-7"`).
-- Keep `CONFIG_SLAB_MERGE_DEFAULT=n` (`SLAB_BUCKETS` hardening + clean `/proc/slabinfo`).
+## 5. Key Config & Architectural Invariants
+- Keep `CONFIG_LOCALVERSION="-xantes"`, `CONFIG_SCHED_DEBUG=y` (`vh_sched` requires `sched_feat_keys`), `CONFIG_SCHEDSTATS=n`.
+- Keep `CONFIG_SCHED_CASS=y` paired with `SCHED_FEAT(DELAY_DEQUEUE, false)` in `kernel/sched/features.h` (prevents stale `util_est` accumulation).
+- Keep `CONFIG_CPU_IDLE_GOV_TEO=y` (`CONFIG_CPU_IDLE_GOV_MENU=n`), `PM_QOS_REQ_AFFINE_IRQ=y` (`cpu_latency_qos_remove_request()` before `free_irq()`).
+- Keep `CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY=y`, `CONFIG_ZRAM_BACKEND_LZ77EH=y`, and `CONFIG_S2MPU_PASSTHROUGH=m`.
+- Keep `CONFIG_IRQ_SBALANCE=y` (`POLL_MSEC=250`, `THRESH=250`, `EXCLUDE_CPUS="6-7"`), `CONFIG_MALI_GATOR_SUPPORT=n`, and `CONFIG_HIBERNATION=n`.
+- Keep `KERNEL_SU_UAPI_VERSION = 5` in `KernelSU-Next/uapi/supercall.h` for `ksud 3.4.2` (`uapi: 5`) compatibility.

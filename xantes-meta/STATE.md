@@ -1,34 +1,24 @@
-# STATE — 2026-11-27 (FROZEN: `6.12.93-xantes`)
+# STATE — 2026-11-30 (`6.12.93-xantes`)
 
-Device: Pixel 7 `panther` (`28051FDH2003H3`), **crDroid 17** (`CP2A.260605.016`), slot `_a`.
-Running: **`6.12.93-xantes` (`#6`)**, branch `xantes`, tag **`6.12.93-xantes`** (`0d58ab348`), known-good tag `xantes-known-good` (`287eb0c8d`).
-Release images: `images/` (canonical 6-partition set + `SHA256SUMS`).
+Device: Pixel 7 `panther` (`28051FDH2003H3`), **crDroid 17** (`CP3A.261005.002.A1` / Android 17), slot `_a`.  
+Release target: **`6.12.93-xantes`**, branch `xantes-6.12`.
 
-## Verified final soak (`0d58ab348`, 2026-11-27 15:53 CET)
-- **Uptime & deep sleep:** `10h 42m`, **`suspend_success: 594`**, 0 reboots, 0 `eh:` / `s2mpu` / `SError` faults (including post-sleep camera + video recording check).
-- **`[lz77eh]` ZRAM:** `2.20 GB → 807 MB` (**`2.79×`**, ~1.41 GB RAM saved) with `backing_dev: /dev/block/loop48` intact.
-- **Memory & slab:** `MemTotal` 7.45 GB, `MemAvailable` **3.21 GB**, `SUnreclaim` **332 MB**, `PSI` **0.00%**, **`cred`** dead flat at **`1,625` active / `94` slabs** (no leak).
-- **IRQ & Wi-Fi:** `[sbalanced]` active (`30s` total CPU over 10h 42m, <0.08%), `mali`/`ufshcd`/`dhdpcie`/`drmdsim` balanced across A76 CPUs 4–5 (`0` on X1 6–7); `dhd_dpc` affinity mask confirmed **`3f`** (CPUs 0–5).
+## Pre-Release Soak Summary (`2026-11-29` → `2026-11-30`)
+- **Uptime & deep sleep:** **`11h 07m+`**, **`suspend_stats/success = 1190`**, `failed_prepare = 0`, `failed_resume = 0`, 0 kernel `BUG`/`Oops`/`WARNING`/`UBSAN`/`free_irq` warnings in `dmesg`, 0 runtime crashes.
+- **`[lz77eh]` ZRAM + PM QoS:** Emerald Hill hardware compressor (`8` dcmd slots) paired with `PM_QOS_REQ_AFFINE_IRQ` keeping the compression IRQ CPU out of deep idle during active batches + `zcomp` on-stack traversal optimization.
+- **CPUFreq & Idle:** `schedutil` (with 20% OPP step-down rounding, `sugov_hold_freq() = false`, FIE scale-up, in-flight amend, and guarded `!IS_ENABLED(CONFIG_VH_SCHED)` `sched_pixel` fallback so `sched_pixel` remains selectable when `vh_sched` is loaded) + `teo` cpuidle (`CONFIG_CPU_IDLE_GOV_MENU=n`, TEO intercept/fast-idle + disabled-state skip).
+- **Root & Userspace:** `KernelSU-Next v3.4.2` (`ksud` UAPI v5 compat, `su -V = 33355`), `SuSFS v2.3.0`, `libperfmgr` `/dev/null` spoof + `logdw` socket suppression (`0` `libperfmgr` logcat lines), `xantes-engine` verified active.
 
-## Changelog (r8 → r10-final)
+## Changelog (`2026-11-29` → `2026-11-30` Series)
+- **`sched/fair` & `cpufreq/schedutil`:** Ported `NO_DELAY_DEQUEUE` (under `CONFIG_SCHED_CASS`), `util_est` EWMA reset + post-PELT order, `cpu_util()` runnable contention, `sysctl_sched_migration_cost=0`, `CACHE_HOT_BUDDY=false`, `update_sd_pick_busiest` energy fix, `sugov_amend`, FIE scale-up, `sugov_hold_freq() = false`, 20% OPP rounding, `hook_order`, `dl_need_update`, `cpufreq_hotplug_suspend`, and mainline `v7.4-rc4` `pelt`/`cpuset_mutex`/`uclamp_validate` fixes.
+- **`cpuidle` & `PM`:** `teo_intercepts`, `v7.4-rc4` disabled idle state skip, `__CPU_PM_CPU_IDLE_ENTER` macro cleanup, `wq_freeze`, `freezer_check`, `wakelocks_limit`, `sync_state_only`, and Sultan's per-CPU `PM_QOS_REQ_AFFINE_IRQ` + `cpuidle_wake_idle_cpus()`.
+- **`irq` & `gs201` drivers:** `bcm4389`/`pl330`/`dit` `sbalance` coexistence, `i2c-exynos5` `IRQF_NOBALANCING`, `pcie-exynos-rc` ch0 affinity, `pinctrl-exynos` GPIO + per-pin wakeup EINT affinity, `lwis`, `mali_uid`, `dwc3-exynos-otg`, `bcm4389_key`, `aoc` + `mailbox-wc`, `edgetpu`/`gxp` `_unlocked` dma-buf, `panel_handoff`, `exynos-pd` `~GENPD_FLAG_ALWAYS_ON`, `eh` IRQ-affined PM QoS + clean teardown order before `free_irq()`, `focaltech/ft3658` IRQ + `PM_QOS` teardown order fix, `cpif` `tpmon` CPU/INT/MIF boost block, `max77779_charger` UBSAN shift fix.
+- **`mm` / `fs` / `block` / `net`:** `workingset`, `percpu_noio`, `zram_wb`, `zcomp`, `blk_plug`, `blk_cgroup_punt`, `pagewalk` `ACTION_SUBTREE` reset, `vma_uaf`, `shrinker`, `highatomic`, `contpte`, `filemap_miss` + fault-around guard, `vmstat_cpu_down`, `ncm_unbind`, `wq_chained`/`unbound`, `tmigr_livelock`, `ufs_devcmd`, `step_wise`, `futex`, `selinux_avc`, `af_unix_scm`, `libperfmgr` `/dev/null` + `logdw` block, and mainline `6.12.94–119` OOM/`aio`/`splice`/`tee`/`copy_file_range`/`fs_pin`/`ucount` fixes.
+- **Config & build:** `CONFIG_MALI_GATOR_SUPPORT=n` (with trace guards in `mali_kbase_pm_driver.c`), `CONFIG_HIBERNATION=n`, `CONFIG_CPU_IDLE_GOV_MENU=n`, restored AOSP `vmlinux.lds.h`/`vmlinux.lds.S`, and clean `xantes-meta/patches/` for `KernelSU-Next`.
 
-### r8 (2026-11-25) — Unlocked full-module bringup on crDroid 17
-- Moved `tree` and `out` to `$HOME/.kbuild/` (space-free); built unlocked ThinLTO `Image` + all 342 `.ko`s in-tree.
-- Confirmed exact Mali DDK match (`1.5 Valhall-"r54p3-00eac0"`) between crDroid 17 and YAAP 17; booted cleanly with YAAP 17 `dtbo.img` + repacked 6-partition set (+175 MB usable RAM, 0 SELinux AVC denials).
+---
 
-### r9 (2026-11-25, `020e572b5`) — Hybrid Mount VFS, `lz77eh`, `lz4hc`, fixes
-- Ported in-kernel `CONFIG_HYBRIDMOUNT=y` (`fs/hybridmount/`) from `6.1.190` `0291f4473`.
-- Added synchronous Emerald Hill `lz77eh` backend (`eh_compress_page_sync()` + `backend_lz77eh.c`) + `CONFIG_ZRAM_BACKEND_LZ4HC=y`.
-- Ported `i2c-exynos5.c` clock-balance fix and Espada v4 uclamp bucket-leak (`2f37c06cf`, `c98b2cc19`) + `sugov_start()` (`2bd4d2106`) fixes.
-
-### r10 → r10-final (2026-11-25 → 2026-11-27, `0d58ab348`)
-- Ported Espada v4 16 ms PELT half-life (`sched_pelt_multiplier=2`) and set `CONFIG_SCHEDSTATS=n` (`SCHED_DEBUG=y` kept for `vh_sched`).
-- Reverted `ca885a08a` (`f_fs.c` `ffs_ep0_open` ↔ `functionfs_unbind` AB-BA USB/ADB deadlock).
-- **`74c2e6ecb` / `4a053d9` (`KernelSU-Next`):** Fixed `struct cred` refcount leak in `sucompat.c:128` (`get_current_cred()` → `current_cred()`), eliminating the recurring `SUnreclaim` / `cred` RAM leak.
-- **`4d3ca9051`:** Applied `lz77eh-fix2-diagnostic.patch` (`cntvct_el0` + spin cap, bounded `eh_clear_cintr_status()`, `dump_regs=0`, 2s compress `fault_until`), enabled `CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY=y`, and fixed `i2c-exynos5.c:1027` `pm_runtime_put_noidle()` PM leak.
-- **`b175dbf1e`:** Ported Sultan's `CONFIG_IRQ_SBALANCE=y` to 6.12.93 (`POLL_MSEC=250`, `THRESH=250`, `EXCLUDE_CPUS="6-7"`, CASS-safe capacity guard).
-- **`287eb0c8d`:** Fixed `lz77eh` post-suspend hard lockup root cause in `s2mpu-passthrough.c` — `gs201-s2mpu.dtsi` defines `s2mpu_eh@17040000` with neither `power-domains` nor `always-on`, so it was skipped at probe and left blocking all EH DMA after deep sleep on battery. Matched `s2mpu_eh` so `resume_early()` restores `NS_CTRL0=0`.
-- **`0d58ab348` (final polish):** Per-slot cache-line-aligned `struct eh_dcmd_status_slot` (`decompr_status[8]`), `fault_until` re-check inside `fifo_prod_lock`, `serialize_decomp` `0444`, `bcm4389` `-DCUSTOM_DPC_CPUMASK=0x3f` (CPUs 0–5), and `s2mpu_eh` resume comment.
-
-## Status
-**Frozen.** Only revisit if a new issue appears or a future Android/ROM update requires a kernel rebase.
+## Historical Baseline (`r8 → r10-final`, 2026-11-25 → 2026-11-27)
+- **r8:** Unlocked full-module ThinLTO `Image` + 342 `.ko` build (`1.5 Valhall-"r54p3-00eac0"` Mali DDK match).
+- **r9:** Ported `CONFIG_HYBRIDMOUNT=y`, `lz77eh` + `CONFIG_ZRAM_BACKEND_LZ4HC=y`, `i2c-exynos5` clock fix, uclamp bucket-leak & `sugov_start()` fixes.
+- **r10 → r10-final (`0d58ab348`):** 16 ms PELT half-life, `CONFIG_SCHEDSTATS=n`, `sucompat.c` cred leak fix, `lz77eh` fix2 + `DCMD_STATUS_IN_MEMORY=y`, `CONFIG_IRQ_SBALANCE=y`, `s2mpu_eh@17040000` suspend/resume fix, and `bcm4389` `dhd_dpc` affinity `0x3f`.
