@@ -3437,7 +3437,6 @@ static void max77759_charger_remove(struct i2c_client *client)
 	 * still running releases the wakeup source it took.
 	 */
 	cancel_delayed_work_sync(&data->wcin_inlim_work);
-	cancel_delayed_work_sync(&data->wcin_charge_disable_work);
 	cancel_delayed_work_sync(&data->mode_rerun_work);
 	cancel_delayed_work_sync(&data->otg_fccm_worker);
 

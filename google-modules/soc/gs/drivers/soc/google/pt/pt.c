@@ -730,13 +730,6 @@ ptid_t pt_client_mutate_size(struct pt_handle *handle, int old_id, int new_id, s
 	*size = handle->pts[new_id].size;
 	spin_unlock_irqrestore(&handle->lock, flags);
 
-	/* The flush above misses an entry the resize thread already
-	 * dequeued; wait for it with handle->lock released, since the
-	 * callback may take that lock.
-	 */
-	if (ptid != PT_PTID_INVALID)
-		pt_resize_list_wait_completion(&handle->pts[old_id]);
-
 	return ptid;
 }
 
@@ -772,8 +765,6 @@ void pt_client_free(struct pt_handle *handle, int id)
 	if (handle->pts[id].ptid != PT_PTID_INVALID)
 		pt_driver_free(handle, id);
 	spin_unlock_irqrestore(&handle->lock, flags);
-
-	pt_resize_list_wait_completion(&handle->pts[id]);
 }
 
 void pt_client_disable(struct pt_handle *handle, int id)
@@ -857,9 +848,6 @@ void pt_client_unregister(struct pt_handle *handle)
 	for (id = 0; id < handle->id_cnt; id++)
 		pt_resize_list_disable(&handle->pts[id]);
 	spin_unlock_irqrestore(&handle->lock, flags);
-
-	for (id = 0; id < handle->id_cnt; id++)
-		pt_resize_list_wait_completion(&handle->pts[id]);
 
 	kfree(handle);
 }
