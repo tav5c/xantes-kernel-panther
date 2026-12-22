@@ -2818,6 +2818,8 @@ int dw3000_setup_irq(struct dw3000 *dw)
 		irq_flags = IRQF_TRIGGER_HIGH;
 	}
 
+	irq_flags |= IRQF_NO_AUTOEN;
+
 	/* Hook interruption */
 	rc = devm_request_irq(dw->dev, dw->spi->irq, dw3000_irq_handler,
 			      irq_flags, dev_name(dw->dev), dw);
@@ -2826,9 +2828,6 @@ int dw3000_setup_irq(struct dw3000 *dw)
 			dw->spi->irq, rc);
 		return rc;
 	}
-
-	/* Disable interrupt before enabling the device */
-	disable_irq_nosync(dw->spi->irq);
 
 	return 0;
 }
@@ -7037,7 +7036,7 @@ int dw3000_transfers_init(struct dw3000 *dw)
 		goto alloc_err;
 	dw->msg_read_all_sys_status = dw3000_alloc_prepare_xfer(
 		dw, DW3000_SYS_STATUS_ID, 0, 8, DW3000_SPI_RD_BIT);
-	if (!dw->msg_read_sys_status)
+	if (!dw->msg_read_all_sys_status)
 		goto alloc_err;
 	dw->msg_read_sys_time = dw3000_alloc_prepare_xfer(
 		dw, DW3000_SYS_TIME_ID, 0, 4, DW3000_SPI_RD_BIT);
@@ -7258,14 +7257,25 @@ int dw3000_disable(struct dw3000 *dw)
 	atomic_set(&dw->iface_is_started, false);
 	/* Handle DEEP-SLEEP active case early */
 	if (dw->current_operational_state < DW3000_OP_STATE_INIT_RC) {
-		/* Seems chip is sleeping or already power-off. Just ensure
-		   wake-up timer will not fire since not required anymore. */
-		dw3000_idle_cancel_timer(dw);
+		/*
+		 * hrtimer_cancel() and not dw3000_idle_cancel_timer(): this is
+		 * a teardown path, so a running dw3000_idle_timeout() must be
+		 * waited for, the same way the awake branch below does it.
+		 */
+		hrtimer_cancel(&dw->idle_timer);
 		/* No need to call disable_irq() since already called and this
 		   will require calling two times enable_irq() later because
 		   enable/disable_irq are nested! */
 		return 0;
 	}
+	/*
+	 * The chip is awake, so the idle timer may still be armed for the
+	 * whole idle duration. Cancel it and wait for a callback that is
+	 * already running: this context is freed once the state machine
+	 * thread returns, and dw3000_idle_timeout() must not run past
+	 * that point.
+	 */
+	hrtimer_cancel(&dw->idle_timer);
 	/* No IRQs after this point */
 	disable_irq(dw->spi->irq);
 	/* Disable further interrupt generation */

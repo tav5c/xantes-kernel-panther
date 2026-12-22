@@ -24,6 +24,13 @@ static int touch_offload_open(struct inode *inode, struct file *file)
 	context->file_in_use = true;
 	mutex_unlock(&context->file_lock);
 
+	/*
+	 * The read path treats *offset as a cursor into the frame it built, so
+	 * the caller must not supply one: packed_frame_size - *offset is
+	 * signed, and a negative copy_size becomes a huge copy_to_user().
+	 */
+	nonseekable_open(inode, file);
+
 	/* Prepare context for consumer. E.g., event queue */
 	return 0;
 }
@@ -121,6 +128,14 @@ static ssize_t touch_offload_read(struct file *file, char __user *user_buffer,
 		mutex_unlock(&context->buffer_lock);
 		return 0;
 	} else if (context->packed_frame == NULL) {
+		/*
+		 * touch_offload_free_buffers() drops the frame on
+		 * reconfiguration but cannot reach the struct file, so reset
+		 * *offset here to keep the pair (packed_frame == NULL,
+		 * *offset == 0) that the size computation relies on.
+		 */
+		*offset = 0;
+
 		/* Process the next queued buffer */
 
 		while (list_empty(&context->frame_queue)) {
@@ -430,7 +445,21 @@ static int touch_offload_free_buffers(struct touch_offload_context *context)
 	context->reserved_frame = NULL;
 	INIT_LIST_HEAD(&context->free_pool);
 	INIT_LIST_HEAD(&context->frame_queue);
+
+	/* Invalidate the pair: touch_offload_read() handles only
+	 * *offset == packed_frame_size or packed_frame == NULL, and a stale
+	 * packed_frame makes it compute a negative copy_size.
+	 */
+	context->packed_frame = NULL;
 	context->packed_frame_size = 0;
+
+	/* touch_offload_allocate_buffers() reallocates this on every
+	 * TOUCH_OFFLOAD_IOC_WR_CONFIGURE; leaving it to devres leaks one
+	 * buffer per reconfiguration until the device is detached.
+	 */
+	devm_kfree(context->device, context->prealloc_packed_frame);
+	context->prealloc_packed_frame = NULL;
+	context->prealloc_packed_frame_size = 0;
 
 	mutex_unlock(&context->buffer_lock);
 
@@ -451,6 +480,7 @@ static long touch_offload_ioctl(struct file *file, unsigned int ioctl_num,
 	{
 		struct TouchOffloadIocGetCaps getCaps;
 
+		memset(&getCaps, 0, sizeof(getCaps));
 		/* Copy previously-populated caps */
 		memcpy(&getCaps.caps, &context->caps,
 		       sizeof(context->caps));

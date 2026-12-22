@@ -4927,6 +4927,15 @@ static bool panel_update_local_hbm_notimeout_locked(struct exynos_panel *ctx)
 static void panel_update_local_hbm_locked(struct exynos_panel *ctx)
 {
 	if (ctx->hbm.local_hbm.requested_state) {
+		/*
+		 * hbm_data_init() leaves ctx->hbm.wq NULL when
+		 * create_singlethread_workqueue() fails; without a workqueue
+		 * there is no expiry to arm.
+		 */
+		if (!ctx->hbm.wq) {
+			panel_update_local_hbm_notimeout_locked(ctx);
+			return;
+		}
 		/* reset timeout timer if re-enabling lhbm */
 		if (!is_local_hbm_disabled(ctx)) {
 			mod_delayed_work(ctx->hbm.wq, &ctx->hbm.local_hbm.timeout_work,
@@ -5251,9 +5260,14 @@ static void hbm_data_init(struct exynos_panel *ctx)
 	ctx->hbm.wq = create_singlethread_workqueue("hbm_workq");
 	if (!ctx->hbm.wq)
 		dev_err(ctx->dev, "failed to create hbm workq!\n");
-	else {
-		INIT_DELAYED_WORK(&ctx->hbm.local_hbm.timeout_work, local_hbm_timeout_work);
-	}
+
+	/*
+	 * Initialise the work even when the workqueue was not created: queueing
+	 * an uninitialised delayed_work arms a timer whose function is NULL,
+	 * and expire_timers() then leaves WORK_STRUCT_PENDING_BIT set, which
+	 * makes every later queue a no-op or a spin.
+	 */
+	INIT_DELAYED_WORK(&ctx->hbm.local_hbm.timeout_work, local_hbm_timeout_work);
 
 	if (is_local_hbm_post_enabling_supported(ctx)) {
 		kthread_init_worker(&ctx->hbm.local_hbm.worker);
@@ -5681,6 +5695,39 @@ static int parse_panel_index(const struct mipi_dsi_device *dsi)
 		return -EINVAL;
 }
 
+/**
+ * exynos_panel_quiesce() - stop every asynchronous user of @ctx
+ * @ctx: panel context
+ *
+ * @ctx is devm_kzalloc'd, so the device core frees it as soon as the driver
+ * callback that owns it returns, while the work items armed against it run
+ * on system_wq and @ctx->hbm.wq with no lifetime of their own.  Both
+ * teardown paths must run this while @ctx, @ctx->bl and the DSI host are
+ * still valid: .remove, and the probe-failure returns, for which the driver
+ * core never invokes .remove.
+ */
+static void exynos_panel_quiesce(struct exynos_panel *ctx)
+{
+	cancel_delayed_work_sync(&ctx->idle_work);
+	cancel_delayed_work_sync(&ctx->normal_mode_work);
+	cancel_work_sync(&ctx->notify_panel_mode_changed.work);
+	cancel_work_sync(&ctx->notify_brightness_changed_work);
+
+	/*
+	 * The work is uninitialised or never armed exactly when @ctx->hbm.wq
+	 * is NULL, so gate the cancel on the same condition as the destroy.
+	 */
+	if (ctx->hbm.wq) {
+		cancel_delayed_work_sync(&ctx->hbm.local_hbm.timeout_work);
+		destroy_workqueue(ctx->hbm.wq);
+	}
+
+	if (!IS_ERR_OR_NULL(ctx->hbm.local_hbm.thread))
+		kthread_stop(ctx->hbm.local_hbm.thread);
+
+	wakeup_source_unregister(ctx->notify_panel_mode_changed.ws);
+}
+
 int exynos_panel_common_init(struct mipi_dsi_device *dsi,
 				struct exynos_panel *ctx)
 {
@@ -5803,11 +5850,15 @@ int exynos_panel_common_init(struct mipi_dsi_device *dsi,
 	INIT_WORK(&ctx->notify_panel_mode_changed.work, notify_panel_mode_changed_worker);
 	INIT_WORK(&ctx->notify_brightness_changed_work, notify_brightness_changed_worker);
 
+	/*
+	 * Initialise the work item even for a panel that never arms it: the
+	 * teardown cancels it unconditionally, and a cancel on a work_struct
+	 * whose func is NULL trips WARN_ON(!work->func) in __flush_work().
+	 */
+	INIT_DELAYED_WORK(&ctx->normal_mode_work, exynos_panel_normal_mode_work);
 	if (exynos_panel_func && exynos_panel_func->run_normal_mode_work &&
-	    ctx->desc->normal_mode_work_delay_ms) {
+	    ctx->desc->normal_mode_work_delay_ms)
 		ctx->normal_mode_work_delay_ms = ctx->desc->normal_mode_work_delay_ms;
-		INIT_DELAYED_WORK(&ctx->normal_mode_work, exynos_panel_normal_mode_work);
-	}
 
 	BLOCKING_INIT_NOTIFIER_HEAD(&ctx->notifier_head);
 
@@ -5824,6 +5875,7 @@ int exynos_panel_common_init(struct mipi_dsi_device *dsi,
 	ret = exynos_panel_of_backlight(ctx);
 	if (ret) {
 		dev_err(ctx->dev, "failed to register devtree backlight (%d)\n", ret);
+		exynos_panel_quiesce(ctx);
 		return ret;
 	}
 
@@ -5877,6 +5929,7 @@ int exynos_panel_common_init(struct mipi_dsi_device *dsi,
 	return 0;
 
 err_panel:
+	exynos_panel_quiesce(ctx);
 	drm_bridge_remove(&ctx->bridge);
 	drm_panel_remove(&ctx->panel);
 	dev_err(ctx->dev, "failed to probe samsung panel driver(%d)\n", ret);
@@ -5900,6 +5953,14 @@ EXPORT_SYMBOL_GPL(exynos_panel_probe);
 void exynos_panel_remove(struct mipi_dsi_device *dsi)
 {
 	struct exynos_panel *ctx = mipi_dsi_get_drvdata(dsi);
+
+	/*
+	 * @ctx is devm_kzalloc'd and @ctx->bl is freed by the unregister below,
+	 * so quiesce every asynchronous context that can dereference them before
+	 * anything is torn down, and while the DSI host is still attached so
+	 * that a work item caught mid-flight can finish its transfers.
+	 */
+	exynos_panel_quiesce(ctx);
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);

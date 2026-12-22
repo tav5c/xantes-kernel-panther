@@ -617,6 +617,7 @@ struct wm_coeff_ctl {
 	struct soc_bytes_ext bytes_ext;
 	unsigned int flags;
 	snd_ctl_elem_type_t type;
+	struct work_struct work;
 };
 
 static const char *wm_adsp_mem_region_name(unsigned int type)
@@ -1047,6 +1048,8 @@ static int wm_coeff_write_ctrl_raw(struct wm_coeff_ctl *ctl,
 	int ret;
 	unsigned int reg;
 
+	lockdep_assert_held(&dsp->pwr_lock);
+
 	ret = wm_coeff_base_reg(ctl, &reg);
 	if (ret)
 		return ret;
@@ -1155,6 +1158,8 @@ static int wm_coeff_read_ctrl_raw(struct wm_coeff_ctl *ctl,
 	int ret;
 	unsigned int reg;
 
+	lockdep_assert_held(&dsp->pwr_lock);
+
 	ret = wm_coeff_base_reg(ctl, &reg);
 	if (ret)
 		return ret;
@@ -1248,12 +1253,6 @@ static int wm_coeff_get_acked(struct snd_kcontrol *kcontrol,
 
 	return 0;
 }
-
-struct wmfw_ctl_work {
-	struct wm_adsp *dsp;
-	struct wm_coeff_ctl *ctl;
-	struct work_struct work;
-};
 
 static unsigned int wmfw_convert_flags(unsigned int in, unsigned int len)
 {
@@ -1403,16 +1402,16 @@ static void wm_adsp_signal_event_controls(struct wm_adsp *dsp,
 
 static void wm_adsp_ctl_work(struct work_struct *work)
 {
-	struct wmfw_ctl_work *ctl_work = container_of(work,
-						      struct wmfw_ctl_work,
-						      work);
+	struct wm_coeff_ctl *ctl = container_of(work, struct wm_coeff_ctl,
+						work);
 
-	wmfw_add_ctl(ctl_work->dsp, ctl_work->ctl);
-	kfree(ctl_work);
+	wmfw_add_ctl(ctl->dsp, ctl);
 }
 
 static void wm_adsp_free_ctl_blk(struct wm_coeff_ctl *ctl)
 {
+	cancel_work_sync(&ctl->work);
+
 	kfree(ctl->cache);
 	kfree(ctl->name);
 	kfree(ctl->subname);
@@ -1426,7 +1425,6 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 				  unsigned int flags, snd_ctl_elem_type_t type)
 {
 	struct wm_coeff_ctl *ctl;
-	struct wmfw_ctl_work *ctl_work;
 	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
 	const char *region_name;
 	int ret;
@@ -1512,27 +1510,22 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 		goto err_ctl_subname;
 	}
 
+	/*
+	 * The work item is initialised before the control is published: a
+	 * WMFW_CTL_FLAG_SYS control returns below without ever queueing it,
+	 * and wm_adsp_free_ctl_blk() cancels the work unconditionally.
+	 */
+	INIT_WORK(&ctl->work, wm_adsp_ctl_work);
+
 	list_add(&ctl->list, &dsp->ctl_list);
 
 	if (flags & WMFW_CTL_FLAG_SYS)
 		return 0;
 
-	ctl_work = kzalloc(sizeof(*ctl_work), GFP_KERNEL);
-	if (!ctl_work) {
-		ret = -ENOMEM;
-		goto err_list_del;
-	}
-
-	ctl_work->dsp = dsp;
-	ctl_work->ctl = ctl;
-	INIT_WORK(&ctl_work->work, wm_adsp_ctl_work);
-	schedule_work(&ctl_work->work);
+	schedule_work(&ctl->work);
 
 	return 0;
 
-err_list_del:
-	list_del(&ctl->list);
-	kfree(ctl->cache);
 err_ctl_subname:
 	kfree(ctl->subname);
 err_ctl_name:
@@ -2067,14 +2060,29 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, int type,
 	char ctl_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
 	int ret;
 
-	ctl = wm_adsp_get_ctl(dsp, name, type, alg);
-	if (!ctl)
-		return -EINVAL;
+	/*
+	 * The list walk, the cache update and the register transaction
+	 * have to be one critical section: a firmware download holds the
+	 * same lock and rewrites both the control list and the DSP memory
+	 * underneath it.
+	 */
+	mutex_lock(&dsp->pwr_lock);
 
-	if (len > ctl->len)
+	ctl = wm_adsp_get_ctl(dsp, name, type, alg);
+	if (!ctl) {
+		mutex_unlock(&dsp->pwr_lock);
 		return -EINVAL;
+	}
+
+	if (len > ctl->len) {
+		mutex_unlock(&dsp->pwr_lock);
+		return -EINVAL;
+	}
 
 	ret = wm_coeff_write_ctrl(ctl, buf, len);
+
+	mutex_unlock(&dsp->pwr_lock);
+
 	if (ret)
 		return ret;
 
@@ -2105,15 +2113,26 @@ int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, int type,
 		     unsigned int alg, void *buf, size_t len)
 {
 	struct wm_coeff_ctl *ctl;
+	int ret;
+
+	mutex_lock(&dsp->pwr_lock);
 
 	ctl = wm_adsp_get_ctl(dsp, name, type, alg);
-	if (!ctl)
+	if (!ctl) {
+		mutex_unlock(&dsp->pwr_lock);
 		return -EINVAL;
+	}
 
-	if (len > ctl->len)
+	if (len > ctl->len) {
+		mutex_unlock(&dsp->pwr_lock);
 		return -EINVAL;
+	}
 
-	return wm_coeff_read_ctrl(ctl, buf, len);
+	ret = wm_coeff_read_ctrl(ctl, buf, len);
+
+	mutex_unlock(&dsp->pwr_lock);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
 
@@ -3320,6 +3339,13 @@ int wm_adsp_event(struct snd_soc_dapm_widget *w,
 		break;
 
 	case SND_SOC_DAPM_PRE_PMD:
+		/*
+		 * The shutdown event walks the control list and writes to a
+		 * control, so it belongs in the same critical section that
+		 * publishes running = false rather than before it.
+		 */
+		mutex_lock(&dsp->pwr_lock);
+
 		/* Tell the firmware to cleanup */
 		wm_adsp_signal_event_controls(dsp, WM_ADSP_FW_EVENT_SHUTDOWN);
 
@@ -3329,8 +3355,6 @@ int wm_adsp_event(struct snd_soc_dapm_widget *w,
 		/* Log firmware state, it can be useful for analysis */
 		if (dsp->ops->show_fw_status)
 			dsp->ops->show_fw_status(dsp);
-
-		mutex_lock(&dsp->pwr_lock);
 
 		dsp->running = false;
 
@@ -3461,6 +3485,29 @@ int wm_halo_init(struct wm_adsp *dsp)
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);
 
+/*
+ * Drop the kcontrol that a coefficient control registered with the card. The
+ * kcontrol keeps a pointer into struct wm_coeff_ctl through private_value, so it
+ * has to be gone before the block is freed.
+ */
+static void wm_adsp_remove_ctl(struct wm_adsp *dsp, struct wm_coeff_ctl *ctl)
+{
+	struct snd_ctl_elem_id id;
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+
+	if (dsp->component->name_prefix)
+		snprintf(name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN, "%s %s",
+			 dsp->component->name_prefix, ctl->name);
+	else
+		snprintf(name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN, "%s", ctl->name);
+
+	memset(&id, 0, sizeof(id));
+	id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	memcpy(id.name, name, strlen(name) + 1);
+
+	snd_ctl_remove_id(dsp->component->card->snd_card, &id);
+}
+
 void wm_adsp2_remove(struct wm_adsp *dsp)
 {
 	struct wm_coeff_ctl *ctl;
@@ -3469,6 +3516,8 @@ void wm_adsp2_remove(struct wm_adsp *dsp)
 		ctl = list_first_entry(&dsp->ctl_list, struct wm_coeff_ctl,
 					list);
 		list_del(&ctl->list);
+		if (dsp->component && dsp->component->card)
+			wm_adsp_remove_ctl(dsp, ctl);
 		wm_adsp_free_ctl_blk(ctl);
 	}
 }

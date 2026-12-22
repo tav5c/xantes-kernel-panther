@@ -1393,6 +1393,7 @@ static long filp_send_ioctl(struct file *filp,
 		default:
 			dev_err(dev, "Unknown transfer type: 0x%x\n",
 				shm[shm_idx].transfer);
+			ret = -EINVAL;
 			goto shm_share_failed;
 		}
 		ret = dn_share_fd(dn, shm[shm_idx].fd, shm[shm_idx].transfer,
@@ -1829,6 +1830,7 @@ static void _go_offline(struct tipc_virtio_dev *vds)
 		chan->remote = 0;
 		chan_trigger_event(chan, TIPC_CHANNEL_SHUTDOWN);
 		mutex_unlock(&chan->lock);
+		vds_del_channel(vds, chan);
 		kref_put(&chan->refcount, _free_chan);
 	}
 
@@ -2233,7 +2235,6 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
 
 	mutex_lock(&vds->lock);
 	vds->state = VDS_DEAD;
-	vds->vdev = NULL;
 	mutex_unlock(&vds->lock);
 
 	vdev->config->reset(vdev);
@@ -2245,6 +2246,10 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
 	vds_free_msg_buf_list(vds, &vds->free_buf_list);
 
 	vdev->config->del_vqs(vds->vdev);
+
+	mutex_lock(&vds->lock);
+	vds->vdev = NULL;
+	mutex_unlock(&vds->lock);
 
 	kref_put(&vds->refcount, _free_vds);
 }

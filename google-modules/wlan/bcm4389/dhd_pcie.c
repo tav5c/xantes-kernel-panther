@@ -1296,9 +1296,28 @@ dhdpcie_cto_recovery_handler(dhd_pub_t *dhd)
 		return;
 	}
 
-	/* Disable PCIe Runtime PM to avoid D3_ACK timeout.
+	/*
+	 * Disable PCIe Runtime PM before taking pm_lock.  This is not just a
+	 * flag store: dhd_runtime_pm_disable() also wakes the RPM thread when
+	 * the bus is already suspended and then waits (bounded by
+	 * RPM_WAKE_UP_TIMEOUT) for bus->runtime_resume_done, i.e. for an
+	 * in-flight suspend/resume to finish.  The resume it waits for takes
+	 * bus->pm_lock itself, so this call must not be made while holding it.
 	 */
 	DHD_DISABLE_RUNTIME_PM(dhd);
+
+	/*
+	 * Serialize against runtime PM.  Runtime PM is disabled and any
+	 * suspend/resume that was in flight has drained above, so a suspend
+	 * that was sampled before the disable can now only enter the D3
+	 * handshake by waiting here.  Such a suspend is refused for the whole
+	 * CTO episode by dhd_query_bus_erros(), which reads bus->cto_triggered --
+	 * set by the ISR before it scheduled this handler -- and returns from
+	 * dhdpcie_bus_suspend() before that function reaches its own
+	 * is_linkdown test.  is_linkdown is assigned only at the end of this
+	 * recovery, so it is not what covers the window.
+	 */
+	mutex_lock(&bus->pm_lock);
 
 	/* Sleep for 1 seconds so that any AXI timeout
 	 * if running on ALP clock also will be captured
@@ -1334,6 +1353,7 @@ dhdpcie_cto_recovery_handler(dhd_pub_t *dhd)
 #endif /* CONFIG_ARCH_MSM */
 #endif /* SUPPORT_LINKDOWN_RECOVERY */
 	bus->is_linkdown = TRUE;
+	mutex_unlock(&bus->pm_lock);
 	bus->dhd->hang_reason = HANG_REASON_PCIE_CTO_DETECT;
 	/* Send HANG event */
 	dhd_os_send_hang_message(bus->dhd);
@@ -2773,13 +2793,12 @@ dhdpcie_bus_remove_prep(dhd_bus_t *bus)
 	bus->dhd->busstate = DHD_BUS_DOWN;
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
-#ifdef PCIE_INB_DW
-	/* De-Initialize the lock to serialize Device Wake Inband activities */
-	if (bus->inb_lock) {
-		osl_spin_lock_deinit(bus->dhd->osh, bus->inb_lock);
-		bus->inb_lock = NULL;
-	}
-#endif
+	/*
+	 * bus->inb_lock is deliberately NOT de-initialized here: the DPC thread
+	 * takes it while draining the D2H ring and is still running at this
+	 * point.  dhdpcie_bus_release() frees it once dhd_detach() has stopped
+	 * the DPC.
+	 */
 
 	dhd_os_sdlock(bus->dhd);
 
@@ -2949,13 +2968,6 @@ dhdpcie_bus_release(dhd_bus_t *bus)
 			}
 			dhd_deinit_dpc_histos(bus->dhd);
 
-			dhd_deinit_bus_lp_state_lock(bus);
-			dhd_deinit_bar1_switch_lock(bus);
-			dhd_deinit_backplane_access_lock(bus);
-			dhd_deinit_pwr_req_lock(bus);
-#ifdef PCIE_INB_DW
-			dhd_deinit_dongle_ds_lock(bus);
-#endif /* PCIE_INB_DW */
 #ifdef BCMQT
 			if (IDMA_ACTIVE(bus->dhd)) {
 			/**
@@ -2975,6 +2987,25 @@ dhdpcie_bus_release(dhd_bus_t *bus)
 			 * So dhdpcie_bus_release_dongle should be called only after the dhd_detach.
 			 */
 			dhd_detach(bus->dhd);
+			/*
+			 * dhd_detach() has stopped the DPC thread, which is the last
+			 * context that takes the transport spinlocks.  Freeing them any
+			 * earlier leaves the DPC running against NULL (i.e. unlocked)
+			 * locks, silently dropping the in-band device-wake mutual
+			 * exclusion, and leaves a window where the DPC reads a lock
+			 * pointer that has already been de-initialized.
+			 */
+			dhd_deinit_bus_lp_state_lock(bus);
+			dhd_deinit_bar1_switch_lock(bus);
+			dhd_deinit_backplane_access_lock(bus);
+			dhd_deinit_pwr_req_lock(bus);
+#ifdef PCIE_INB_DW
+			dhd_deinit_dongle_ds_lock(bus);
+			if (bus->inb_lock) {
+				osl_spin_lock_deinit(bus->dhd->osh, bus->inb_lock);
+				bus->inb_lock = NULL;
+			}
+#endif /* PCIE_INB_DW */
 			dhdpcie_bus_release_dongle(bus, osh, dongle_isolation, TRUE);
 #if defined(__linux__)
 			DHD_ERROR(("%s: disable pcie dev\n", __FUNCTION__));

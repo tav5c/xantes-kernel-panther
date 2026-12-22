@@ -1242,8 +1242,15 @@ static int s3c2410wdt_panic_handler(struct notifier_block *nb,
 		return -ENODEV;
 
 	timeout = wdt->wdt_device.timeout;
+
+	/*
+	 * The little cluster registers this notifier before either slot is
+	 * published, so a failed sibling probe leaves s3c_wdt[BIG_CLUSTER]
+	 * NULL and dereferencing it would lose the forced reset.
+	 */
 	for (i = 0; i < MAX_WATCHDOG_CLUSTER_CNT; i++)
-		s3c_wdt[i]->in_panic = 1;
+		if (s3c_wdt[i])
+			s3c_wdt[i]->in_panic = 1;
 
 	/* We assumed that num_online_cpus() > 1 status is abnormal */
 	if (num_online_cpus() > 1)
@@ -1524,6 +1531,15 @@ static int s3c2410wdt_pm_notifier(struct notifier_block *notifier,
 				  unsigned long pm_event, void *v)
 {
 	struct s3c2410_wdt *wdt = s3c_wdt[LITTLE_CLUSTER];
+
+	/*
+	 * s3c2410wdt_probe() registers this notifier before it publishes the
+	 * slot, so a suspend in flight while the module is reloaded reaches
+	 * this callback with wdt == NULL; the other consumers of s3c_wdt[]
+	 * carry the same guard.
+	 */
+	if (!wdt)
+		return NOTIFY_DONE;
 
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
@@ -1848,9 +1864,7 @@ static void s3c2410wdt_remove(struct platform_device *dev)
 
 	s3c2410wdt_cpufreq_deregister(wdt);
 
-	clk_disable_unprepare(wdt->rate_clock);
-	wdt->rate_clock = NULL;
-	wdt->gate_clock = NULL;
+	clk_disable_unprepare(wdt->gate_clock);
 
 	unregister_pm_notifier(&s3c2410wdt_pm_nb);
 

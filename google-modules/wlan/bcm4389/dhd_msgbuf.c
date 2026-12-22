@@ -4647,6 +4647,7 @@ dhd_prot_reset(dhd_pub_t *dhd)
 	int i = 0;
 #endif /* FLOW_RING_PREALLOC */
 	struct dhd_prot *prot = dhd->prot;
+	bool ring_attached;
 
 	DHD_TRACE(("%s\n", __FUNCTION__));
 
@@ -4654,7 +4655,44 @@ dhd_prot_reset(dhd_pub_t *dhd)
 		return;
 	}
 
+	/* dhd_prot_detach() reaches this function on dhd_prot_attach()'s own
+	 * failure path (dhd_msgbuf.c:3806-3809), where the DPC work items are
+	 * still the memset from dhd_linux.c:9067 -- the INIT_DELAYED_WORK and
+	 * INIT_WORK that give them a func run at dhd_linux.c:9503 and :9553,
+	 * AFTER the attach call.  dhd_dpc_kill() would then cancel_work_sync()
+	 * a zeroed work_struct and reach WARN_ON(!work->func)
+	 * (kernel/workqueue.c:3444, via __cancel_work_timer -> __flush_work at
+	 * :3533).  DHD_LB and DHD_LB_RXP are both defined for this object, so
+	 * the rx_napi cancel that reaches it is compiled in.
+	 *
+	 * ring_attached is TRUE only between dhd_prot_init() (:4444) and the
+	 * store below, which is exactly while there is a ring for the DPC to
+	 * parse, so capture it before clearing it and drain only when it was
+	 * set.  It cannot be read after the store: the store is the first
+	 * statement of the region this correction edits.
+	 */
+	ring_attached = dhd->ring_attached;
 	dhd->ring_attached = FALSE;
+
+	if (ring_attached) {
+		/* The DPC kthread parses a D2H ring outside ring_lock -- it drops
+		 * the lock in dhd_prot_get_read_addr()'s caller and then reads the
+		 * message the address points at -- so the ring buffers and their
+		 * rd/wr/curr_rd words must not be wiped underneath it.
+		 * dhd_dpc_kill() only cancels the dispatcher work, and in kthread
+		 * mode that does not wait for a DPC that is already inside
+		 * dhd_bus_dpc(), so drain the bus-busy bit the DPC sets around its
+		 * parse as well.  The wait is bounded and only reports; it never
+		 * aborts the reset.
+		 */
+		dhd_dpc_kill(dhd);
+		dhd_os_busbusy_wait_bitmask(dhd, &dhd->dhd_bus_busy_state,
+			DHD_BUS_BUSY_IN_DPC, 0);
+		if (dhd->dhd_bus_busy_state & DHD_BUS_BUSY_IN_DPC) {
+			DHD_ERROR(("%s: DPC still in dhd_bus_dpc(), state 0x%x\n",
+				__FUNCTION__, dhd->dhd_bus_busy_state));
+		}
+	}
 
 	dhd_prot_flowrings_pool_reset(dhd);
 
@@ -4747,6 +4785,34 @@ dhd_prot_reset(dhd_pub_t *dhd)
 	 * so when stopping bus, flowrings shall be deleted
 	 */
 	if (dhd->flow_rings_inited) {
+		int timeleft = 0;
+
+		/* The DPC walks dhd->flow_ring_table through DHD_FLOW_RING(),
+		 * which does no NULL test, and dhd_flow_rings_deinit() leaves
+		 * max_tx_flowid set, so DHD_FLOW_RING_INV_ID() still accepts the
+		 * flowid after the table is freed.  Quiesce the DPC first.
+		 */
+		dhd_dpc_kill(dhd);
+		/* dhd_dpc_kill() does NOT stop the DPC when it runs as a kthread:
+		 * the ISR dispatches it with dhd_sched_dpc() -> binary_sema_up(),
+		 * not through dhd_dpc_dispatcher_work, and only PROC_STOP()
+		 * terminates the thread.  An iteration already inside
+		 * dhd_bus_dpc() holds DHD_BUS_BUSY_IN_DPC until it returns, and
+		 * busstate is DHD_BUS_DOWN here, so dhd_bus_dpc()'s guard rejects
+		 * every later entry.  Wait for the iteration in flight, and report
+		 * if it does not leave: every sibling caller of this primitive
+		 * logs the timeout (dhd_common.c:1979, dhd_linux.c:6535, :13546,
+		 * :15971, :19577, dhd_pcie_linux.c:852) and a silent one here
+		 * would leave the single condition under which the quiesce did
+		 * not happen with no trace at all.
+		 */
+		timeleft = dhd_os_busbusy_wait_bitmask(dhd,
+			&dhd->dhd_bus_busy_state, DHD_BUS_BUSY_IN_DPC, 0);
+		if ((dhd->dhd_bus_busy_state & DHD_BUS_BUSY_IN_DPC) != 0) {
+			DHD_ERROR(("%s: Timed out(%d) waiting for the DPC to leave "
+				"dhd_bus_dpc(), dhd_bus_busy_state=0x%x\n", __FUNCTION__,
+				timeleft, dhd->dhd_bus_busy_state));
+		}
 		dhd_flow_rings_deinit(dhd);
 	}
 

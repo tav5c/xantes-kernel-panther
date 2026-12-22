@@ -1836,6 +1836,32 @@ dhd_rtt_set_target_list_mode(dhd_pub_t *dhd)
 	}
 }
 
+/* Release the LCI/LCR IEs cached for the current request.  Call this
+ * before target_info[] is reset, so the pointers are still valid.
+ */
+static void
+dhd_rtt_free_target_lci_lcr(dhd_pub_t *dhd, rtt_config_params_t *rtt_config)
+{
+#ifdef WL_RTT_LCI
+	int i;
+
+	for (i = 0; i < RTT_MAX_TARGET_CNT; i++) {
+		if (rtt_config->target_info[i].LCI) {
+			MFREE(dhd->osh, rtt_config->target_info[i].LCI,
+				rtt_config->target_info[i].LCI->len +
+				BCM_XTLV_HDR_SIZE);
+			rtt_config->target_info[i].LCI = NULL;
+		}
+		if (rtt_config->target_info[i].LCR) {
+			MFREE(dhd->osh, rtt_config->target_info[i].LCR,
+				rtt_config->target_info[i].LCR->len +
+				BCM_XTLV_HDR_SIZE);
+			rtt_config->target_info[i].LCR = NULL;
+		}
+	}
+#endif /* WL_RTT_LCI */
+}
+
 int
 dhd_rtt_set_cfg(dhd_pub_t *dhd, rtt_config_params_t *params)
 {
@@ -1884,6 +1910,7 @@ dhd_rtt_set_cfg(dhd_pub_t *dhd, rtt_config_params_t *params)
 		goto exit;
 	}
 
+	dhd_rtt_free_target_lci_lcr(dhd, &rtt_status->rtt_config);
 	memset(rtt_status->rtt_config.target_info, 0, TARGET_INFO_SIZE(RTT_MAX_TARGET_CNT));
 	rtt_status->rtt_config.rtt_target_cnt = params->rtt_target_cnt;
 	memcpy(rtt_status->rtt_config.target_info,
@@ -1895,6 +1922,36 @@ dhd_rtt_set_cfg(dhd_pub_t *dhd, rtt_config_params_t *params)
 	rtt_status->start_idx = dhd_rtt_set_next_target_idx(dhd, 0);
 
 	dhd_rtt_set_target_list_mode(dhd);
+
+	/*
+	 * Hand this request its own block of FTM session ids.  The sid is
+	 * the only request identity a proxd event carries, so a request
+	 * must not reuse the sids of its predecessor: a trailing event of
+	 * a cancelled request would otherwise be indistinguishable from
+	 * one of this request's and would be attributed to it.  Sessions
+	 * are numbered from WL_PROXD_SID_HOST_START, inside the block the
+	 * firmware reserves for the host, and the block is rotated once
+	 * per request.  Only a pure legacy target list numbers its
+	 * sessions this way; the nan list leaves target_info[].sid at
+	 * zero, and a mixed list keeps using FTM_DEFAULT_SESSION.
+	 */
+	if (rtt_status->rtt_config.target_list_mode ==
+			RNG_TARGET_LIST_MODE_LEGACY) {
+		int i;
+
+		rtt_status->sid_base = rtt_status->sid_next;
+		if ((rtt_status->sid_base < WL_PROXD_SID_HOST_START) ||
+				(rtt_status->sid_base + params->rtt_target_cnt - 1) >
+				WL_PROXD_SID_HOST_END) {
+			rtt_status->sid_base = WL_PROXD_SID_HOST_START;
+		}
+		rtt_status->sid_next = rtt_status->sid_base +
+			params->rtt_target_cnt;
+		for (i = 0; i < params->rtt_target_cnt; i++) {
+			rtt_status->rtt_config.target_info[i].sid =
+				rtt_status->sid_base + i;
+		}
+	}
 
 	if (rtt_status->cur_idx < rtt_status->rtt_config.rtt_target_cnt) {
 #ifdef WL_NAN
@@ -2721,6 +2778,7 @@ dhd_rtt_stop(dhd_pub_t *dhd, struct ether_addr *mac_list, int mac_cnt)
 		INIT_LIST_HEAD(&rtt_status->rtt_results_cache);
 		/* clear information for rtt_config */
 		rtt_status->rtt_config.rtt_target_cnt = 0;
+		dhd_rtt_free_target_lci_lcr(dhd, &rtt_status->rtt_config);
 		memset(rtt_status->rtt_config.target_info, 0,
 			TARGET_INFO_SIZE(RTT_MAX_TARGET_CNT));
 		rtt_status->cur_idx = 0;
@@ -3295,7 +3353,7 @@ dhd_rtt_start(dhd_pub_t *dhd)
 	mutex_lock(&rtt_status->rtt_mutex);
 	if (rtt_status->rtt_config.target_list_mode ==
 		RNG_TARGET_LIST_MODE_LEGACY) {
-		uint16 sid = WL_PROXD_SID_HOST_START;
+		uint16 sid = rtt_status->sid_base;
 		DHD_RTT_MEM(("Configuring RTT sessions, count %d\n",
 			rtt_status->rtt_config.rtt_target_cnt));
 		for (i = 0; i < rtt_status->rtt_config.rtt_target_cnt; i++) {
@@ -4317,6 +4375,7 @@ dhd_rtt_handle_rtt_session_end(dhd_pub_t *dhd)
 			dhd_rtt_ftm_enable(dhd, FALSE);
 		}
 		rtt_config->rtt_target_cnt = 0;
+		dhd_rtt_free_target_lci_lcr(dhd, rtt_config);
 		(void)memset_s(rtt_config->target_info, TARGET_INFO_SIZE(RTT_MAX_TARGET_CNT),
 			0, TARGET_INFO_SIZE(RTT_MAX_TARGET_CNT));
 		rtt_status->cur_idx = 0;
@@ -4507,6 +4566,7 @@ dhd_rtt_handle_directed_rtt_burst_end(dhd_pub_t *dhd, struct ether_addr *peer_ad
 	int err_at = 0;
 	rtt_status_info_t *rtt_status;
 	bool is_new = TRUE;
+	bool header_allocated = FALSE;
 	rtt_results_header_t *rtt_results_header = NULL;
 #endif /* WL_CFG80211 */
 
@@ -4525,6 +4585,7 @@ dhd_rtt_handle_directed_rtt_burst_end(dhd_pub_t *dhd, struct ether_addr *peer_ad
 				err_at = 1;
 				goto exit;
 			}
+			header_allocated = TRUE;
 			/* Initialize the head of list for rtt result */
 			INIT_LIST_HEAD(&rtt_results_header->result_list);
 			/* same src and header len */
@@ -4570,7 +4631,12 @@ exit:
 	if (ret != BCME_OK) {
 		DHD_RTT_ERR(("dhd_rtt_handle_directed_rtt_burst_end: failed, "
 			" ret = %d, err_at = %d\n", ret, err_at));
-		if (rtt_results_header) {
+		/*
+		 * Only the header this call allocated is ours to free.  When
+		 * the peer already had results, rtt_results_header points at
+		 * the cache's header, which is still linked and published.
+		 */
+		if (header_allocated) {
 			list_del(&rtt_results_header->list);
 			MFREE(dhd->osh, rtt_results_header,
 				sizeof(rtt_results_header_t));
@@ -4820,6 +4886,31 @@ dhd_rtt_event_handler(dhd_pub_t *dhd, wl_event_msg_t *event, void *event_data)
 		DHD_RTT(("Ignore Proxd event for the unexpected peer "MACDBG
 			" expected peer "MACDBG"\n", MAC2STRDBG(&event->addr),
 			MAC2STRDBG(&target->addr)));
+		goto exit;
+	}
+
+	/*
+	 * The peer MAC alone does not identify the request: consecutive
+	 * requests to the same peer are the normal case.  target_info[]
+	 * holds the sid of the FTM session this request created - the
+	 * request's sid block is handed out in dhd_rtt_set_cfg(), under
+	 * rtt_mutex, before this work thread configures the sessions, and
+	 * it is disjoint from the predecessor request's block - and the
+	 * firmware echoes that sid in every event it generates for the
+	 * session.  So an event whose sid is not this target's sid is not
+	 * this request's: either it is a trailing completion of an older
+	 * or cancelled request, or it belongs to another target of this
+	 * request, which the driver has already moved past.  Both are
+	 * dropped.  The check is skipped while the target holds no sid at
+	 * all, which covers the nan target list; it does NOT cover a mixed
+	 * list (that arm reuses FTM_DEFAULT_SESSION for every target), a
+	 * responder enabled after a legacy request (rtt_status->flags is
+	 * never cleared), or reuse of the 256-id host block once the base
+	 * wraps.
+	 */
+	if (target->sid && (ltoh16(p_event->sid) != target->sid)) {
+		DHD_RTT(("Ignore Proxd event for the stale session sid %d, "
+			"expected sid %d\n", ltoh16(p_event->sid), target->sid));
 		goto exit;
 	}
 

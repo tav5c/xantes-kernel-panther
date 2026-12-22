@@ -696,6 +696,15 @@ ptid_t pt_client_mutate_size(struct pt_handle *handle, int old_id, int new_id, s
 	struct pt_driver *driver;
 	unsigned long flags;
 
+	/*
+	 * Bound both ids before indexing: pt_handle_check() below panics after
+	 * handle->pts[] has already been dereferenced, so it cannot protect
+	 * the index.
+	 */
+	if ((old_id < 0) || (old_id >= handle->id_cnt) ||
+	    (new_id < 0) || (new_id >= handle->id_cnt))
+		return PT_PTID_INVALID;
+
 	driver = handle->pts[old_id].driver;
 	if (driver != handle->pts[new_id].driver)
 		return PT_PTID_INVALID;
@@ -707,13 +716,28 @@ ptid_t pt_client_mutate_size(struct pt_handle *handle, int old_id, int new_id, s
 		return PT_PTID_INVALID;
 	}
 	ptid = pt_driver_mutate(handle, old_id, new_id);
-	pt_trace(handle, old_id, false);
-	pt_trace(handle, new_id, true);
+	if (ptid != PT_PTID_INVALID) {
+		/* pt_driver_mutate() clears pts[old_id].enabled without
+		 * going through pt_resize_list_disable(), so an entry
+		 * queued for it stays in resize_list and a later
+		 * pt_client_disable_no_free() skips the drain.
+		 */
+		pt_resize_list_disable(&handle->pts[old_id]);
+		pt_trace(handle, old_id, false);
+		pt_trace(handle, new_id, true);
+	}
 	/* Update by driver callback */
 	*size = handle->pts[new_id].size;
 	spin_unlock_irqrestore(&handle->lock, flags);
-	return ptid;
 
+	/* The flush above misses an entry the resize thread already
+	 * dequeued; wait for it with handle->lock released, since the
+	 * callback may take that lock.
+	 */
+	if (ptid != PT_PTID_INVALID)
+		pt_resize_list_wait_completion(&handle->pts[old_id]);
+
+	return ptid;
 }
 
 void pt_client_disable_no_free(struct pt_handle *handle, int id)
@@ -739,9 +763,17 @@ void pt_client_free(struct pt_handle *handle, int id)
 		spin_unlock_irqrestore(&handle->lock, flags);
 		return;
 	}
+	/*
+	 * The resize thread may already be running this pts' callback with
+	 * no lock held, and it dereferences handle->data and handle->pts[id];
+	 * flush it before the ptid is freed.
+	 */
+	pt_resize_list_disable(&handle->pts[id]);
 	if (handle->pts[id].ptid != PT_PTID_INVALID)
 		pt_driver_free(handle, id);
 	spin_unlock_irqrestore(&handle->lock, flags);
+
+	pt_resize_list_wait_completion(&handle->pts[id]);
 }
 
 void pt_client_disable(struct pt_handle *handle, int id)
@@ -772,9 +804,9 @@ ptid_t pt_client_enable_size(struct pt_handle *handle, int id, size_t *size)
 	}
 	/* Update by driver callback */
 	*size = handle->pts[id].size;
-	spin_unlock_irqrestore(&handle->lock, flags);
 	if (ptid != PT_PTID_INVALID)
 		pt_resize_list_enable(&handle->pts[id]);
+	spin_unlock_irqrestore(&handle->lock, flags);
 	return ptid;
 }
 
@@ -815,6 +847,19 @@ void pt_client_unregister(struct pt_handle *handle)
 	}
 
 	spin_unlock_irqrestore(&handle->lock, flags);
+
+	/* The ptid checks above say nothing about the resize thread: a pts
+	 * can still be queued, or already dequeued and running, when its
+	 * ptid has been freed, and the callback dereferences handle->data
+	 * and handle->pts without a lock.
+	 */
+	spin_lock_irqsave(&handle->lock, flags);
+	for (id = 0; id < handle->id_cnt; id++)
+		pt_resize_list_disable(&handle->pts[id]);
+	spin_unlock_irqrestore(&handle->lock, flags);
+
+	for (id = 0; id < handle->id_cnt; id++)
+		pt_resize_list_wait_completion(&handle->pts[id]);
 
 	kfree(handle);
 }
@@ -1221,15 +1266,15 @@ static int pt_sysctl_command(const struct ctl_table *ctl, int write,
 	case PT_FN_RESIZE:
 		if (retscanf < 3)
 			return -EINVAL;
-		if ((!handle) || (id >= handle->id_cnt))
+		if ((!handle) || (id < 0) || (id >= handle->id_cnt))
 			return -ENOENT;
 		pt_resize_internal(&handle->pts[id], size_newid);
 		break;
 	case PT_FN_MUTATE:
 		if (retscanf < 4)
 			return -EINVAL;
-		if ((!handle) || (id >= handle->id_cnt)
-			|| (size_newid >= handle->id_cnt))
+		if ((!handle) || (id < 0) || (id >= handle->id_cnt)
+			|| (size_newid < 0) || (size_newid >= handle->id_cnt))
 			return -ENOENT;
 		pt_client_mutate(handle, id, size_newid);
 		break;

@@ -5095,7 +5095,14 @@ dhd_sched_dpc(dhd_pub_t *dhdp)
 	if (dhd->thr_dpc_ctl.thr_pid >= 0) {
 		binary_sema_up(&dhd->thr_dpc_ctl);
 		return;
-	} else {
+	}
+
+	/*
+	 * dhd->tasklet is tasklet_init()ed only in tasklet mode. In thread
+	 * mode thr_pid also goes negative when PROC_STOP terminates the DPC
+	 * thread, and scheduling the tasklet then would call a NULL func.
+	 */
+	if (dhd_dpc_prio < 0) {
 		tasklet_schedule(&dhd->tasklet);
 	}
 }
@@ -6677,6 +6684,7 @@ dhd_stop(struct net_device *net)
 				__FUNCTION__, &dhd->rx_napi_struct, net, net->name));
 			skb_queue_purge(&dhd->rx_napi_queue);
 			napi_disable(&dhd->rx_napi_struct);
+			__skb_queue_purge(&dhd->rx_process_queue);
 			netif_napi_del(&dhd->rx_napi_struct);
 			dhd->rx_napi_netdev = NULL;
 		}
@@ -9112,6 +9120,9 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 #ifndef BCMDBUS
 	dhd->thr_dpc_ctl.thr_pid = DHD_PID_KT_TL_INVALID;
 	dhd->thr_wdt_ctl.thr_pid = DHD_PID_KT_INVALID;
+#ifdef DHD_PCIE_RUNTIMEPM
+	dhd->thr_rpm_ctl.thr_pid = DHD_PID_KT_INVALID;
+#endif /* DHD_PCIE_RUNTIMEPM */
 #ifdef DHD_WET
 	dhd->pub.wet_info = dhd_get_wet_info(&dhd->pub);
 #endif /* DHD_WET */
@@ -9367,6 +9378,13 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 	init_timer_compat(&dhd->timer, dhd_watchdog, dhd);
 	dhd->default_wd_interval = dhd_watchdog_ms;
 
+	/*
+	 * Mark the threads as created before the first one is started: the
+	 * detach path tests each thread's own thr_pid, so it can still stop
+	 * the threads that did start when a later PROC_START fails.
+	 */
+	dhd_state |= DHD_ATTACH_STATE_THREADS_CREATED;
+
 	if (dhd_watchdog_prio >= 0) {
 		/* Initialize watchdog thread */
 		PROC_START(dhd_watchdog_thread, dhd, &dhd->thr_wdt_ctl, 0, "dhd_watchdog_thread");
@@ -9383,7 +9401,6 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 	init_timer_compat(&dhd->rpm_timer, dhd_runtimepm, dhd);
 	dhd->rpm_timer_valid = FALSE;
 
-	dhd->thr_rpm_ctl.thr_pid = DHD_PID_KT_INVALID;
 	PROC_START(dhd_rpm_state_thread, dhd, &dhd->thr_rpm_ctl, 0, "dhd_rpm_state_thread");
 	if (dhd->thr_rpm_ctl.thr_pid < 0) {
 		goto fail;
@@ -9423,8 +9440,6 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 		}
 	}
 #endif /* BCMDBUS */
-
-	dhd_state |= DHD_ATTACH_STATE_THREADS_CREATED;
 
 #if defined(CONFIG_PM_SLEEP)
 	if (!dhd_pm_notifier_registered) {
@@ -14135,6 +14150,13 @@ void dhd_detach(dhd_pub_t *dhdp)
 	 */
 	DHD_ERROR(("%s: making dhdpub up FALSE\n", __FUNCTION__));
 	dhd->pub.up = 0;
+	/*
+	 * Drain the hang work here, before the state its handler reads is
+	 * released further down: dhd_hang_process() walks dhd->iflist[0] and
+	 * the cfg80211 object, and both are freed before the cancel that
+	 * used to sit near the end of this function.
+	 */
+	cancel_work_sync(&dhd->dhd_hang_process_work);
 	if (!(dhd->dhd_state & DHD_ATTACH_STATE_DONE)) {
 		/* Give sufficient time for threads to start running in case
 		 * dhd_attach() has failed
@@ -14266,7 +14288,12 @@ void dhd_detach(dhd_pub_t *dhdp)
 
 			dhd_if_del_sta_list(ifp);
 
+#ifdef DHD_4WAYM4_FAIL_DISCONNECT
+			cancel_delayed_work_sync(&ifp->m4state_work);
+#endif /* DHD_4WAYM4_FAIL_DISCONNECT */
+
 			MFREE(dhd->pub.osh, dhd->iflist[0], sizeof(*ifp));
+			dhd->iflist[0] = NULL;
 			ifp = NULL;
 #ifdef WL_CFG80211
 			if (cfg && cfg->wdev) {
@@ -14317,6 +14344,26 @@ void dhd_detach(dhd_pub_t *dhdp)
 	}
 #endif /* WL_NATOE */
 
+#if defined(DHD_LB) && defined(DHD_LB_RXP)
+	/*
+	 * dhd_napi_poll() re-arms dhd_dpc_dispatcher_work, and napi is only
+	 * disabled from dhd_stop(), which the unbind path does not reach.
+	 * Quiesce the poll before draining the work it feeds.
+	 *
+	 * Only while the instance is live.  napi_disable() is not
+	 * idempotent -- it spins until NAPI_STATE_SCHED clears, and only
+	 * napi_enable() clears it -- and it must not run before
+	 * netif_napi_add(), which is what initialises the napi hrtimer,
+	 * because hrtimer_cancel() dereferences the clock base before it
+	 * tests the timer state.  rx_napi_netdev is the liveness flag the
+	 * two other napi_disable() sites in this file already use:
+	 * dhd_open() sets it before netif_napi_add(), dhd_stop() clears it
+	 * after napi_disable().
+	 */
+	if (dhd->rx_napi_netdev)
+		napi_disable(&dhd->rx_napi_struct);
+#endif /* DHD_LB && DHD_LB_RXP */
+
 	cancel_delayed_work_sync(&dhd->dhd_dpc_dispatcher_work);
 #ifdef DHD_LB
 	if (dhd->dhd_state & DHD_ATTACH_STATE_LB_ATTACH_DONE) {
@@ -14328,6 +14375,8 @@ void dhd_detach(dhd_pub_t *dhdp)
 		cancel_work_sync(&dhd->rx_napi_dispatcher_work);
 		__skb_queue_purge(&dhd->rx_pend_queue);
 		skb_queue_purge(&dhd->rx_emerge_queue);
+		skb_queue_purge(&dhd->rx_napi_queue);
+		__skb_queue_purge(&dhd->rx_process_queue);
 #endif /* DHD_LB_RXP */
 #ifdef DHD_LB_TXP
 		cancel_work_sync(&dhd->tx_dispatcher_work);
@@ -14522,6 +14571,15 @@ void dhd_detach(dhd_pub_t *dhdp)
 	}
 #endif /* DHD_ERPOM */
 
+	/*
+	 * The drain at the top of this function only covers a work that was
+	 * already armed when the teardown began.  dhd_os_send_hang_message()
+	 * arms it again whenever hang_was_sent is clear, and that flag is
+	 * cleared by every early return of dhd_hang_process(); the senders
+	 * (the DPC and the bus error paths) stay live for most of the stretch
+	 * in between.  Drain a second time here, once those senders are gone
+	 * and before dhd_free() releases the dhd_info_t that embeds the work.
+	 */
 	cancel_work_sync(&dhd->dhd_hang_process_work);
 
 	/* Prefer adding de-init code above this comment unless necessary.

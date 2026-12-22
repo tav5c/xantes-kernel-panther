@@ -323,6 +323,16 @@ dhd_cpu_callback(struct notifier_block *nfb, unsigned long action, void *hcpu)
 }
 #endif /* LINUX_VERSION_CODE < 4.10.0 */
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0))
+/*
+ * The state id handed out by cpuhp_setup_state().  CPUHP_AP_ONLINE_DYN is only
+ * the template that asks the hotplug core to reserve a dynamic slot, it is not
+ * the id this driver owns, so it must never be handed back to
+ * cpuhp_remove_state_nocalls().
+ */
+static enum cpuhp_state dhd_cpuhp_state = CPUHP_INVALID;
+#endif /* LINUX_VERSION_CODE < 4.10.0 */
+
 int dhd_register_cpuhp_callback(dhd_info_t *dhd)
 {
 	int cpuhp_ret = 0;
@@ -333,6 +343,8 @@ int dhd_register_cpuhp_callback(dhd_info_t *dhd)
 	if (cpuhp_ret < 0) {
 		DHD_ERROR(("%s(): cpuhp_setup_state failed %d RX LB won't happen \r\n",
 			__FUNCTION__, cpuhp_ret));
+	} else {
+		dhd_cpuhp_state = cpuhp_ret;
 	}
 #else
 	/*
@@ -351,7 +363,10 @@ int dhd_unregister_cpuhp_callback(dhd_info_t *dhd)
 	int ret = 0;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0))
 	/* Don't want to call tear down while unregistering */
-	cpuhp_remove_state_nocalls(CPUHP_AP_ONLINE_DYN);
+	if (dhd_cpuhp_state != CPUHP_INVALID) {
+		cpuhp_remove_state_nocalls(dhd_cpuhp_state);
+		dhd_cpuhp_state = CPUHP_INVALID;
+	}
 #else
 	if (dhd->cpu_notifier.notifier_call != NULL) {
 		unregister_cpu_notifier(&dhd->cpu_notifier);
@@ -1197,6 +1212,7 @@ dhd_lb_rx_napi_dispatch(dhd_pub_t *dhdp)
 	int curr_cpu;
 	int rx_napi_cpu;
 	int prev_dpc_cpu;
+	bool hotplug_locked;
 
 	if (dhd->rx_napi_netdev == NULL) {
 		DHD_ERROR(("%s: dhd->rx_napi_netdev is NULL\n", __FUNCTION__));
@@ -1219,9 +1235,25 @@ dhd_lb_rx_napi_dispatch(dhd_pub_t *dhdp)
 	}
 
 	/*
-	 * Get cpu will disable pre-ermption and will not allow any cpu to go offline
-	 * and call put_cpu() only after scheduling rx_napi_dispatcher_work.
+	 * The candidacy decision below rewrites the shared cpumasks and the
+	 * published cpu ids, which the cpu hotplug callbacks touch from the
+	 * hotplug thread. Hold the hotplug read lock across it so a concurrent
+	 * online/offline notification cannot be lost. get_cpu() is kept for
+	 * curr_cpu: percpu_down_read() disables preemption only inside itself,
+	 * so cpus_read_lock() does not pin this task to a cpu.
+	 *
+	 * Only in process context. The DPC is a kthread when dhd_dpc_prio >= 0
+	 * but a tasklet when it is negative (dhd_linux.c:9418-9427 picks the
+	 * mode, dhd_sched_dpc() at :5101 takes the tasklet branch), and
+	 * cpus_read_lock() opens with might_sleep(), so it is not legal in
+	 * softirq. The file's own comment above dhd_rx_napi_dispatcher_work()
+	 * records the same split: the hotplug exclusion is not required from
+	 * tasklet context. The candidacy read-modify-write is therefore left
+	 * unsynchronised in that mode rather than taking a sleeping lock there.
 	 */
+	hotplug_locked = in_task();
+	if (hotplug_locked)
+		cpus_read_lock();
 	curr_cpu = get_cpu();
 
 	prev_dpc_cpu = atomic_read(&dhd->prev_dpc_cpu);
@@ -1259,6 +1291,9 @@ dhd_lb_rx_napi_dispatch(dhd_pub_t *dhdp)
 	DHD_LB_STATS_INCR(dhd->napi_sched_cnt);
 
 	put_cpu();
+
+	if (hotplug_locked)
+		cpus_read_unlock();
 }
 
 /**
