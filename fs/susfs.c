@@ -241,6 +241,11 @@ void susfs_add_sus_path(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
 	if (info.err) {
 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
@@ -288,6 +293,11 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -424,7 +434,10 @@ static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid_filter);
  */
 static char *susfs_sus_path_app_strings = NULL;
 /* Ensures that there is only one resolving thread running at the same time */
-static atomic_t susfs_sus_path_app_strings_running = ATOMIC_INIT(0);
+/* outstanding refresh requests; non-zero while the thread is alive */
+static atomic_t susfs_sus_path_app_strings_req = ATOMIC_INIT(0);
+/* bumped by every setter, protected by susfs_mutex_lock_sus_path_uid_filter */
+static unsigned long susfs_sus_path_app_strings_gen;
 
 /*
  * Checks whether the given string is a valid app package name.
@@ -688,6 +701,7 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
 	new_bitmap = NULL;
 	kvfree(susfs_sus_path_app_strings);
 	susfs_sus_path_app_strings = new_app_strings;
+	susfs_sus_path_app_strings_gen++;
 	new_app_strings = NULL;
 	if (!is_uid_filter_set_before)
 		is_uid_filter_set_before = true;
@@ -718,70 +732,60 @@ out_copy_to_user:
  * so that the filter stays up to date when the apps are installed or
  * uninstalled, because the uid of an app changes when it is reinstalled.
  */
-static int susfs_sus_path_app_strings_worker(void *data) {
-	struct susfs_sus_path_uid_filter_bitmap *new_bitmap = NULL;
-	struct susfs_sus_path_uid_filter_bitmap *old_bitmap = NULL;
-	struct cred *orig_cred = NULL;
+static void susfs_sus_path_app_strings_refresh(void) {
+	struct susfs_sus_path_uid_filter_bitmap *new_bitmap, *old_bitmap;
 	char *app_strings = NULL;
-	size_t app_str_len = 0;
-	int ret = 0;
+	unsigned long gen = 0;
 
-	/*
-	* The data paths of the apps cannot be accessed with the selinux
-	* restrictions of the default domain of the thread, hence the selinux
-	* domain is switched to the KernelSU one.
-	*/
-	orig_cred = susfs_switch_to_ksu_domain();
-	if (!orig_cred)
-		goto out;
-
-	/* take a snapshot of the stored app package names */
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
 	if (susfs_sus_path_app_strings) {
-		app_str_len = strlen(susfs_sus_path_app_strings);
-		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+		app_strings = kvmalloc(strlen(susfs_sus_path_app_strings) + 1, GFP_KERNEL);
 		if (app_strings)
-			memcpy(app_strings, susfs_sus_path_app_strings, app_str_len + 1);
+			strcpy(app_strings, susfs_sus_path_app_strings);
+		gen = susfs_sus_path_app_strings_gen;
 	}
 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-
 	if (!app_strings)
-		goto out_restore_creds;
+		return;
 
-	new_bitmap = (struct susfs_sus_path_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
-	if (!new_bitmap)
-		goto out_restore_creds;
+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap || susfs_parse_sus_path_app_names(app_strings, new_bitmap->bits, true))
+		goto out;
 
-	/* the apps that are uninstalled already are skipped */
-	ret = susfs_parse_sus_path_app_names(app_strings, new_bitmap->bits, true);
-	if (ret)
-		goto out_restore_creds;
-
-	/*
-	* The old bitmap is zeroed and the newly resolved uids are mapped into
-	* the new one, which is then published to the readers.
-	*/
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
-	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
+	if (gen != susfs_sus_path_app_strings_gen) {
+		/* a setter ran meanwhile: discard and resolve its list again */
+		mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+		atomic_inc(&susfs_sus_path_app_strings_req);
+		goto out;
+	}
+	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap,
+			lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
 	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
 	new_bitmap = NULL;
 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-	synchronize_rcu();
 	kfree_rcu(old_bitmap, rcu);
-
-	SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
-
-out_restore_creds:
-	susfs_restore_creds(orig_cred);
-	orig_cred = NULL;
 out:
-	if (new_bitmap)
-		kfree(new_bitmap);
-	if (app_strings)
-		kvfree(app_strings);
-	atomic_set(&susfs_sus_path_app_strings_running, 0);
+	kfree(new_bitmap);
+	kvfree(app_strings);
+}
 
-	return ret;
+static int susfs_sus_path_app_strings_worker(void *data) {
+	struct cred *orig_cred = susfs_switch_to_ksu_domain();
+	int seen;
+
+	if (!orig_cred) {
+		atomic_set(&susfs_sus_path_app_strings_req, 0);
+		return -EPERM;
+	}
+
+	do {
+		seen = atomic_read(&susfs_sus_path_app_strings_req);
+		susfs_sus_path_app_strings_refresh();
+	} while (atomic_cmpxchg(&susfs_sus_path_app_strings_req, seen, 0) != seen);
+
+	susfs_restore_creds(orig_cred);
+	return 0;
 }
 
 /*
@@ -791,11 +795,11 @@ out:
  */
 void susfs_parse_sus_path_app_strings(void) {
 	/* do not spawn a new thread if there is already one running */
-	if (atomic_cmpxchg(&susfs_sus_path_app_strings_running, 0, 1))
+	if (atomic_inc_return(&susfs_sus_path_app_strings_req) != 1)
 		return;
 
 	if (IS_ERR(kthread_run(susfs_sus_path_app_strings_worker, NULL, "susfs_spuid_appstr"))) {
-		atomic_set(&susfs_sus_path_app_strings_running, 0);
+		atomic_set(&susfs_sus_path_app_strings_req, 0);
 		SUSFS_LOGE("failed to create the thread susfs_sus_path_app_strings\n");
 	}
 }
@@ -948,6 +952,11 @@ void susfs_add_sus_kstat(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	if (*info.target_pathname == '\0') {
 		info.err = -EINVAL;
 		goto out_copy_to_user;
@@ -1060,6 +1069,11 @@ void susfs_update_sus_kstat(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_kstat __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -1310,6 +1324,12 @@ void susfs_set_uname(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.release, '\0', sizeof(info.release)) ||
+	    !memchr(info.version, '\0', sizeof(info.version))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	if (*info.release == '\0' || *info.version == '\0') {
 		info.err = -EFAULT;
 		goto out_copy_to_user;
@@ -1475,6 +1495,12 @@ void susfs_add_open_redirect(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
+	    !memchr(info.redirected_pathname, '\0', sizeof(info.redirected_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
         if (*info.target_pathname == '\0') {
                 info.err = -EINVAL;
 		SUSFS_LOGE("empty target_pathname\n");
@@ -1573,8 +1599,10 @@ void susfs_add_open_redirect(void __user **user_info) {
 	}
 
 	if (is_first_dup_found) {
-		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, redirected_inode->i_ino) {
-			if (!strcmp(tmp_entry_redirected->info.target_pathname, info.redirected_pathname)) {
+		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, tmp_entry_target->redirected_ino) {
+			if (tmp_entry_redirected->reversed_lookup_only &&
+			    !strcmp(tmp_entry_redirected->info.target_pathname,
+				    tmp_entry_target->info.redirected_pathname)) {
 				is_second_dup_found = true;
 				hash_del_rcu(&tmp_entry_redirected->node);
 				break;
@@ -1755,6 +1783,11 @@ void susfs_add_sus_map(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
 	if (info.err) {
 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
@@ -1805,7 +1838,10 @@ static DEFINE_MUTEX(susfs_mutex_lock_priority_uid_filter);
  */
 static char *susfs_priority_app_strings = NULL;
 /* Ensures that there is only one resolving thread running at the same time */
-static atomic_t susfs_priority_app_strings_running = ATOMIC_INIT(0);
+/* outstanding refresh requests; non-zero while the thread is alive */
+static atomic_t susfs_priority_app_strings_req = ATOMIC_INIT(0);
+/* bumped by every setter, protected by susfs_mutex_lock_priority_uid_filter */
+static unsigned long susfs_priority_app_strings_gen;
 
 /*
  * Checks whether the given string is a valid app package name.
@@ -2069,6 +2105,7 @@ void susfs_set_priority_uid_filter(void __user **user_info) {
 	new_bitmap = NULL;
 	kvfree(susfs_priority_app_strings);
 	susfs_priority_app_strings = new_app_strings;
+	susfs_priority_app_strings_gen++;
 	new_app_strings = NULL;
 	if (!is_uid_filter_set_before)
 		is_uid_filter_set_before = true;
@@ -2099,70 +2136,60 @@ out_copy_to_user:
  * so that the filter stays up to date when the apps are installed or
  * uninstalled, because the uid of an app changes when it is reinstalled.
  */
-static int susfs_priority_app_strings_worker(void *data) {
-	struct susfs_priority_uid_filter_bitmap *new_bitmap = NULL;
-	struct susfs_priority_uid_filter_bitmap *old_bitmap = NULL;
-	struct cred *orig_cred = NULL;
+static void susfs_priority_app_strings_refresh(void) {
+	struct susfs_priority_uid_filter_bitmap *new_bitmap, *old_bitmap;
 	char *app_strings = NULL;
-	size_t app_str_len = 0;
-	int ret = 0;
+	unsigned long gen = 0;
 
-	/*
-	 * The data paths of the apps cannot be accessed with the selinux
-	 * restrictions of the default domain of the thread, hence the selinux
-	 * domain is switched to the KernelSU one.
-	 */
-	orig_cred = susfs_switch_to_ksu_domain();
-	if (!orig_cred)
-		goto out;
-
-	/* take a snapshot of the stored app package names */
 	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
 	if (susfs_priority_app_strings) {
-		app_str_len = strlen(susfs_priority_app_strings);
-		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+		app_strings = kvmalloc(strlen(susfs_priority_app_strings) + 1, GFP_KERNEL);
 		if (app_strings)
-			memcpy(app_strings, susfs_priority_app_strings, app_str_len + 1);
+			strcpy(app_strings, susfs_priority_app_strings);
+		gen = susfs_priority_app_strings_gen;
 	}
 	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-
 	if (!app_strings)
-		goto out_restore_creds;
+		return;
 
-	new_bitmap = (struct susfs_priority_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
-	if (!new_bitmap)
-		goto out_restore_creds;
+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+	if (!new_bitmap || susfs_parse_priority_app_names(app_strings, new_bitmap->bits, true))
+		goto out;
 
-	/* the apps that are uninstalled already are skipped */
-	ret = susfs_parse_priority_app_names(app_strings, new_bitmap->bits, true);
-	if (ret)
-		goto out_restore_creds;
-
-	/*
-	 * The old bitmap is zeroed and the newly resolved uids are mapped into
-	 * the new one, which is then published to the readers.
-	 */
 	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
-	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
+	if (gen != susfs_priority_app_strings_gen) {
+		/* a setter ran meanwhile: discard and resolve its list again */
+		mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+		atomic_inc(&susfs_priority_app_strings_req);
+		goto out;
+	}
+	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap,
+			lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
 	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
 	new_bitmap = NULL;
 	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-	synchronize_rcu();
 	kfree_rcu(old_bitmap, rcu);
-
-	SUSFS_LOGI("the uids of the priority uid filter are resolved again\n");
-
-out_restore_creds:
-	susfs_restore_creds(orig_cred);
-	orig_cred = NULL;
 out:
-	if (new_bitmap)
-		kfree(new_bitmap);
-	if (app_strings)
-		kvfree(app_strings);
-	atomic_set(&susfs_priority_app_strings_running, 0);
+	kfree(new_bitmap);
+	kvfree(app_strings);
+}
 
-	return ret;
+static int susfs_priority_app_strings_worker(void *data) {
+	struct cred *orig_cred = susfs_switch_to_ksu_domain();
+	int seen;
+
+	if (!orig_cred) {
+		atomic_set(&susfs_priority_app_strings_req, 0);
+		return -EPERM;
+	}
+
+	do {
+		seen = atomic_read(&susfs_priority_app_strings_req);
+		susfs_priority_app_strings_refresh();
+	} while (atomic_cmpxchg(&susfs_priority_app_strings_req, seen, 0) != seen);
+
+	susfs_restore_creds(orig_cred);
+	return 0;
 }
 
 /*
@@ -2172,11 +2199,11 @@ out:
  */
 void susfs_parse_priority_app_strings(void) {
 	/* do not spawn a new thread if there is already one running */
-	if (atomic_cmpxchg(&susfs_priority_app_strings_running, 0, 1))
+	if (atomic_inc_return(&susfs_priority_app_strings_req) != 1)
 		return;
 
 	if (IS_ERR(kthread_run(susfs_priority_app_strings_worker, NULL, "susfs_gpsp_appstr"))) {
-		atomic_set(&susfs_priority_app_strings_running, 0);
+		atomic_set(&susfs_priority_app_strings_req, 0);
 		SUSFS_LOGE("failed to create the thread susfs_priority_app_strings\n");
 	}
 }
