@@ -38,15 +38,15 @@ extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vf
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
-#define SUSFS_LOGI(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGE(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGI_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGE_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err_ratelimited("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+#define SUSFS_LOGI(fmt, ...) do { if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); } while (0)
+#define SUSFS_LOGE(fmt, ...) do { if (static_branch_likely(&susfs_is_log_enabled)) pr_err("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); } while (0)
+#define SUSFS_LOGI_RL(fmt, ...) do { if (static_branch_likely(&susfs_is_log_enabled)) pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); } while (0)
+#define SUSFS_LOGE_RL(fmt, ...) do { if (static_branch_likely(&susfs_is_log_enabled)) pr_err_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); } while (0)
 #else
-#define SUSFS_LOGI(fmt, ...) 
-#define SUSFS_LOGE(fmt, ...) 
-#define SUSFS_LOGI_RL(fmt, ...)
-#define SUSFS_LOGE_RL(fmt, ...)
+#define SUSFS_LOGI(fmt, ...) do {} while (0)
+#define SUSFS_LOGE(fmt, ...) do {} while (0)
+#define SUSFS_LOGI_RL(fmt, ...) do {} while (0)
+#define SUSFS_LOGE_RL(fmt, ...) do {} while (0)
 #endif
 
 /* selinux hide */
@@ -1422,6 +1422,11 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info) {
 
 	if (copy_from_user(info, (struct st_susfs_spoof_cmdline_or_bootconfig __user*)*user_info, sizeof(struct st_susfs_spoof_cmdline_or_bootconfig))) {
 		info->err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!memchr(info->fake_cmdline_or_bootconfig, '\0', sizeof(info->fake_cmdline_or_bootconfig))) {
+		info->err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
